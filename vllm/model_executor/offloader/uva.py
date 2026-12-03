@@ -119,12 +119,13 @@ class UVAOffloader(BaseOffloader):
                 continue
 
             cpu_data = p.data.to(device="cpu")
-            if self.pin_memory:
-                cpu_data = cpu_data.pin_memory()
-
             if not self.uva_offloading:
+                if self.pin_memory:
+                    cpu_data = cpu_data.pin_memory()
                 p.data = cpu_data
             else:
+                # Hand the view an unpinned tensor: it then pins exactly
+                # nbytes, where pin_memory() rounds up to a power of two.
                 p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
                 p._vllm_is_uva_offloaded = True
 
