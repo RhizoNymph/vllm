@@ -25,7 +25,7 @@ from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.backends.mla.triton_mla_sparse import (
     TritonMLASparseBackend,
     TritonMLASparseImpl,
-    decode_num_splits,
+    plan_decode,
 )
 
 SM80 = DeviceCapability(major=8, minor=0)
@@ -157,9 +157,7 @@ def test_other_capabilities_do_not_list_triton_mla_sparse(capability):
 def test_registry_resolves_backend():
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
-    assert (
-        AttentionBackendEnum.TRITON_MLA_SPARSE.get_class() is TritonMLASparseBackend
-    )
+    assert AttentionBackendEnum.TRITON_MLA_SPARSE.get_class() is TritonMLASparseBackend
     assert TritonMLASparseBackend.get_name() == "TRITON_MLA_SPARSE"
 
 
@@ -168,17 +166,27 @@ def test_registry_resolves_backend():
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("head_dim", [512, 576])
 @pytest.mark.parametrize("num_tokens", [1, 2, 4, 8, 16, 64, 256, 1024])
-def test_decode_num_splits_bounds(num_tokens):
-    splits = decode_num_splits(num_tokens, NUM_HEADS, WIDTH, num_sms=82)
-    assert 1 <= splits <= 32
-    # Enough work per split to amortize the reduce.
-    assert math.ceil(WIDTH / splits) >= 4 * 32 or splits == 1
+def test_decode_plan_bounds(num_tokens, head_dim):
+    plan = plan_decode(num_tokens, NUM_HEADS, head_dim, WIDTH, num_sms=82)
+    assert 1 <= plan.num_splits <= 32
+    # Enough KV rows per split to amortize the reduce.
+    assert math.ceil(WIDTH / plan.num_splits) >= 64
+    # One launch about fills the GPU, never several waves of splits.
+    programs = num_tokens * math.ceil(NUM_HEADS / plan.launch.block_h)
+    assert plan.num_splits == 1 or programs * plan.num_splits <= 82
+    if head_dim > 512:
+        # 576 pads to 1024 columns: only the small tiles fit SM86 smem, and
+        # the split-K reduce needs a power-of-two row, so it runs single pass.
+        assert (plan.launch.block_h, plan.launch.block_k) == (16, 16)
+        assert plan.num_splits == 1
 
 
-def test_decode_num_splits_shrinks_with_batch():
+def test_decode_plan_shrinks_with_batch():
     counts = [
-        decode_num_splits(n, NUM_HEADS, WIDTH, num_sms=82) for n in (1, 8, 64, 512)
+        plan_decode(n, NUM_HEADS, 512, WIDTH, num_sms=82).num_splits
+        for n in (1, 8, 64, 512)
     ]
     assert counts == sorted(counts, reverse=True)
     assert counts[0] > 1 and counts[-1] == 1
@@ -374,7 +382,7 @@ def test_decode_matches_reference(split_q):
 def test_decode_batch1_long_context(context):
     batch = _make_batch([Req(context, 1)], KV_LORA_RANK, 1, seed=context)
     impl = _make_impl(KV_LORA_RANK, 64)
-    assert decode_num_splits(1, NUM_HEADS, WIDTH, impl.num_sms) > 1
+    assert plan_decode(1, NUM_HEADS, KV_LORA_RANK, WIDTH, impl.num_sms).num_splits > 1
     out = _run(impl, batch, split_q=True)
     _compare(f"decode-b1-{context}", out, _reference(batch, SCALE))
 
@@ -417,4 +425,3 @@ def test_rope_576_matches_reference(phase):
     batch = _make_batch(reqs, KV_LORA_RANK + 64, num_decode, seed=3)
     out = _run(_make_impl(KV_LORA_RANK + 64, 128), batch, split_q=True)
     _compare(f"rope576-{phase}", out, _reference(batch, SCALE))
-
