@@ -231,4 +231,17 @@ Features Index:
       - "POST /v1/steering/modules/register with kind: sae_delta | sae_full_reconstruction"
     depends_on: [activation_steering]
     doc: docs/features/sae_steering.md
+  glm5next_pipeline_parallel:
+    description: >
+      Pipeline parallelism for GLM-5.3-Flash (glm5next): a non-last stage
+      completes its last mHC layer's deferred hc_post and sends the
+      [T, hc_mult, H] residual stream; the next stage's first layer runs a
+      standalone hc_pre on it. MTP rejects PP; the mHC native ops apply the
+      fused RMSNorm weight.
+    entry_points:
+      - vllm/models/glm5next/common/model.py (Glm5NextModel.forward, make_empty_intermediate_tensors)
+      - vllm/models/glm5next/common/mtp.py (check_mtp_parallel_config)
+      - vllm/model_executor/layers/mhc.py (MHCPreOp, MHCFusedPostPreOp forward_native)
+    depends_on: []
+    doc: docs/features/glm5next_pipeline_parallel.md
 ```
