@@ -5,6 +5,7 @@ import importlib
 import inspect
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from importlib.util import find_spec
 
 import torch
@@ -3895,6 +3896,27 @@ def _sparse_attn_decode_reduce_kernel(
     )
 
 
+@dataclass(frozen=True)
+class SparseAttnLaunch:
+    """Tile sizes and launch options for the ragged sparse attention kernels.
+
+    The defaults of each wrapper are tuned on gfx9; other GPUs (e.g. CUDA
+    SM8x, ~99 KB of shared memory per block) pass their own.
+    """
+
+    block_h: int
+    block_k: int
+    num_warps: int
+    # None keeps Triton's default pipelining depth.
+    num_stages: int | None = None
+
+    def launch_kwargs(self) -> dict[str, int]:
+        kwargs = {"num_warps": self.num_warps}
+        if self.num_stages is not None:
+            kwargs["num_stages"] = self.num_stages
+        return kwargs
+
+
 def _rocm_sparse_attn_prefill_ragged_triton(
     q: torch.Tensor,
     kv: torch.Tensor,
@@ -3906,6 +3928,7 @@ def _rocm_sparse_attn_prefill_ragged_triton(
     rope_head_dim: int,
     out: torch.Tensor | None = None,
     is_mxfp4: bool = False,
+    launch: SparseAttnLaunch | None = None,
 ) -> torch.Tensor:
     assert q.ndim == 3, f"expected q=[sq,h,d], got {q.shape}"
     assert kv.ndim == 2, f"expected kv=[skv,d], got {kv.shape}"
@@ -3932,10 +3955,13 @@ def _rocm_sparse_attn_prefill_ragged_triton(
         "_rocm_sparse_attn_prefill_ragged_triton",
     )
 
-    block_h = 16
+    if launch is None:
+        launch = SparseAttnLaunch(
+            block_h=16, block_k=16 if head_dim >= 256 else 32, num_warps=4
+        )
+    block_h = launch.block_h
     block_d = triton.next_power_of_2(head_dim)
-    block_k = 16 if head_dim >= 256 else 32
-    num_warps = 4
+    block_k = launch.block_k
     if out is None:
         out = torch.empty_like(q)
     else:
@@ -3970,7 +3996,7 @@ def _rocm_sparse_attn_prefill_ragged_triton(
         BLOCK_H=block_h,
         BLOCK_D=block_d,
         BLOCK_K=block_k,
-        num_warps=num_warps,
+        **launch.launch_kwargs(),
     )
     return out
 
@@ -4282,6 +4308,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
     num_splits: int,
     out: torch.Tensor | None = None,
     is_mxfp4: bool = False,
+    launch: SparseAttnLaunch | None = None,
 ) -> torch.Tensor:
     """Split-K decode over an bf16 ragged KV cache.
 
@@ -4300,6 +4327,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         num_splits: Number of KV splits per query.
         out: Optional destination with `d` trailing elements.
         is_mxfp4: `kv` holds packed `mxfp4_mla` rows instead of bf16.
+        launch: Partial-kernel tiles and launch options; gfx9 defaults if None.
 
     Returns:
         The attention output, `out` when provided.
@@ -4335,9 +4363,15 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         f"expected out trailing dim {head_dim}, got {out.shape[-1]}"
     )
 
-    block_h = _SPARSE_DECODE_BF16_BLOCK_H
+    if launch is None:
+        launch = SparseAttnLaunch(
+            block_h=_SPARSE_DECODE_BF16_BLOCK_H,
+            block_k=_SPARSE_DECODE_BF16_BLOCK_K,
+            num_warps=4,
+        )
+    block_h = launch.block_h
     block_d = triton.next_power_of_2(head_dim)
-    block_k = _SPARSE_DECODE_BF16_BLOCK_K
+    block_k = launch.block_k
     heads_blocks = triton.cdiv(num_heads, block_h)
     comb_dim = nope_head_dim + rope_head_dim
 
@@ -4380,7 +4414,7 @@ def _rocm_sparse_attn_decode_ragged_bf16_triton(
         BLOCK_D=block_d,
         BLOCK_K=block_k,
         NUM_SPLITS=num_splits,
-        num_warps=4,
+        **launch.launch_kwargs(),
     )
 
     _sparse_attn_decode_reduce_kernel[(num_queries, num_heads)](
@@ -4833,6 +4867,7 @@ def rocm_sparse_attn_prefill(
     ragged_indices: torch.Tensor | None = None,
     ragged_indptr: torch.Tensor | None = None,
     kv_cache_dtype: str = "auto",
+    launch: SparseAttnLaunch | None = None,
 ) -> None:
     assert kv.ndim == 3 and kv.shape[1] == 1, (
         f"ROCm Triton sparse prefill expects kv=[skv,1,d], got {kv.shape}"
@@ -4907,6 +4942,7 @@ def rocm_sparse_attn_prefill(
             rope_head_dim=rope_head_dim,
             out=output,
             is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+            launch=launch,
         )
     else:
         assert indices is not None
@@ -4938,6 +4974,7 @@ def rocm_sparse_attn_decode_bf16(
     ragged_indptr: torch.Tensor,
     num_splits: int,
     kv_cache_dtype: str = "auto",
+    launch: SparseAttnLaunch | None = None,
 ) -> None:
     """Run split-K sparse attention over decode rows using an unquantized KV cache.
 
@@ -4955,6 +4992,7 @@ def rocm_sparse_attn_decode_bf16(
         num_splits: KV splits per query, from
             `rocm_sparse_decode_bf16_num_splits`.
         kv_cache_dtype: `"mxfp4_mla"` reads `kv` as packed rows.
+        launch: Partial-kernel tiles and launch options; gfx9 defaults if None.
 
     """
     assert kv.ndim == 3 and kv.shape[1] == 1, (
@@ -4989,6 +5027,7 @@ def rocm_sparse_attn_decode_bf16(
         num_splits=num_splits,
         out=out,
         is_mxfp4=kv_cache_dtype == "mxfp4_mla",
+        launch=launch,
     )
     if not direct:
         output.copy_(out[..., : output.shape[-1]])
