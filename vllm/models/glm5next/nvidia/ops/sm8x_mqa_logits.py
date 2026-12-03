@@ -32,9 +32,7 @@ _UNSCALE = tl.constexpr(65536.0)
 def use_sm8x_indexer() -> bool:
     """Whether the glm5next indexer takes the Triton logits path: CUDA
     devices below SM90, where DeepGEMM's MQA logits kernels do not exist."""
-    return current_platform.is_cuda() and not current_platform.has_device_capability(
-        90
-    )
+    return current_platform.is_cuda() and not current_platform.has_device_capability(90)
 
 
 @functools.cache
@@ -146,6 +144,7 @@ def sm8x_mqa_logits(
         `[M, max_seqlen_k]` fp32: row `m` holds keys
         `[cu_seqlen_ks[m], cu_seqlen_ke[m])` from column 0; the columns past
         a row's length are not written.
+
     """
     q = _as_bytes(q)
     k = _as_bytes(k)
@@ -298,6 +297,7 @@ def sm8x_paged_mqa_logits(
     Returns:
         `[B * next_n, max_model_len]` fp32; columns past a row's context are
         not written.
+
     """
     q = _as_bytes(q)
     batch, next_n, num_heads, head_dim = q.shape

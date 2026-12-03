@@ -254,8 +254,8 @@ def _prefill(run: _Run, forward_meta, stats: dict, sample: int) -> None:
     }
     qs, ws = zip(*(run.queries(i, p) for i, p in enumerate(pos)))
     q, w = torch.cat(qs), torch.cat(ws)
-    k = torch.cat([run.k[i, : n] for i, n in enumerate(run.lens)])
-    gate = torch.cat([run.gate[i, : n] for i, n in enumerate(run.lens)])
+    k = torch.cat([run.k[i, :n] for i, n in enumerate(run.lens)])
+    gate = torch.cat([run.gate[i, :n] for i, n in enumerate(run.lens)])
     out = _call_indexer(run, forward_meta["meta"], t, q, k, w, gate, torch.cat(pos))
     g = torch.Generator().manual_seed(0)
     row0 = 0
@@ -268,9 +268,7 @@ def _prefill(run: _Run, forward_meta, stats: dict, sample: int) -> None:
         row0 += n
 
 
-def _decode_step(
-    run: _Run, forward_meta, step: int, next_n: int, stats: dict
-) -> None:
+def _decode_step(run: _Run, forward_meta, step: int, next_n: int, stats: dict) -> None:
     """One uniform decode step: `next_n` tokens per request (MTP verify when
     > 1, native [B, next_n] rows with per-row context lengths)."""
     from vllm.v1.attention.backends.mla.indexer import (
@@ -326,9 +324,7 @@ def _decode_step(
         ([33000], 12),  # one long context
     ],
 )
-def test_sm8x_indexer_prefill_then_decode(
-    forward_meta, lens, sample, next_n
-) -> None:
+def test_sm8x_indexer_prefill_then_decode(forward_meta, lens, sample, next_n) -> None:
     steps = 6
     # The tail ring holds a pool plus the drafts (Glm5NextTailCache).
     ring = KPOOL * (1 if next_n == 1 else 2)
@@ -357,8 +353,6 @@ def test_sm8x_indexer_constructs_without_deep_gemm() -> None:
             head_dim=D,
             max_pool_len=4096,
             max_total_seq_len=8192,
-            topk_indices_buffer=torch.empty(
-                8, WIDTH, dtype=torch.int32, device="cuda"
-            ),
+            topk_indices_buffer=torch.empty(8, WIDTH, dtype=torch.int32, device="cuda"),
         )
     assert op.topk_backend == "auto"

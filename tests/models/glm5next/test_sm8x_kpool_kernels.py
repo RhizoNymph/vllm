@@ -89,7 +89,14 @@ def test_kpool_compress_writes_reference_cache_entries() -> None:
     assert (vals[~m] == 0).all() and (scales[~m] == 0).all()
 
     got_k, got_scale = kpool_compress_and_write_cache(
-        cache, k, gate, ape, slots, POOL, DIM, return_compressed=True,
+        cache,
+        k,
+        gate,
+        ape,
+        slots,
+        POOL,
+        DIM,
+        return_compressed=True,
         write_cache=False,
     )
     assert got_k.dtype == ref.FP8

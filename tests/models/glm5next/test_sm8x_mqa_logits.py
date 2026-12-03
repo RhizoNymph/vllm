@@ -29,9 +29,7 @@ def _assert_logits_close(got: torch.Tensor, want: torch.Tensor) -> None:
     if want.numel() == 0:
         return
     scale = want.abs().max().clamp_min(1e-30)
-    torch.testing.assert_close(
-        got.double(), want, rtol=1e-5, atol=float(scale) * 1e-6
-    )
+    torch.testing.assert_close(got.double(), want, rtol=1e-5, atol=float(scale) * 1e-6)
 
 
 @pytest.mark.parametrize(
@@ -69,7 +67,9 @@ def test_prefill_logits_match_reference(ctx_lens, rows_per_req) -> None:
     w = torch.randn(m, H, device="cuda", generator=g)
     max_k = int((ke_t - ks_t).max())
 
-    got = sm8x_mqa_logits(q.view(ref.FP8), k.view(ref.FP8), k_scale, w, ks_t, ke_t, max_k)
+    got = sm8x_mqa_logits(
+        q.view(ref.FP8), k.view(ref.FP8), k_scale, w, ks_t, ke_t, max_k
+    )
     assert got.shape == (m, max_k) and got.dtype == torch.float32
     full = ref.pool_logits(q, w, k, k_scale)
     for r in range(m):
@@ -91,7 +91,11 @@ def test_paged_decode_logits_match_reference(page, next_n, per_row_ctx) -> None:
     max_blocks = max_pools // page
     num_blocks = b * max_blocks + 3
     cache = torch.randint(
-        0, 256, (num_blocks, page, D + 4), dtype=torch.uint8, device="cuda",
+        0,
+        256,
+        (num_blocks, page, D + 4),
+        dtype=torch.uint8,
+        device="cuda",
         generator=g,
     )
     # Valid fp32 scales in each page's scale region; finite values elsewhere.
@@ -111,7 +115,11 @@ def test_paged_decode_logits_match_reference(page, next_n, per_row_ctx) -> None:
         context_lens = ctx_t[:, None]
 
     got = sm8x_paged_mqa_logits(
-        q.view(ref.FP8), cache[:, :, None, :], w, context_lens, block_tables,
+        q.view(ref.FP8),
+        cache[:, :, None, :],
+        w,
+        context_lens,
+        block_tables,
         max_pools,
     )
     assert got.shape == (b * next_n, max_pools) and got.dtype == torch.float32

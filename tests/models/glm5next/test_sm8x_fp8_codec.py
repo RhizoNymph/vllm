@@ -87,7 +87,10 @@ def test_encoder_edge_values() -> None:
     big = torch.tensor([464.01, 1e30, float("inf")], device="cuda")
     assert codec.encode_e4m3(big).tolist() == [0x7E] * 3
     assert codec.encode_e4m3(-big).tolist() == [0xFE] * 3
-    assert int(codec.encode_e4m3(torch.tensor([float("nan")], device="cuda"))) & 0x7F == 0x7F
+    assert (
+        int(codec.encode_e4m3(torch.tensor([float("nan")], device="cuda"))) & 0x7F
+        == 0x7F
+    )
 
 
 def test_torch_cuda_matches_cpu_reference() -> None:

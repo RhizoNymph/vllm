@@ -28,12 +28,11 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+
 @functools.cache
 def needs_sw_fp8() -> bool:
     """Whether Triton kernels must use the software e4m3 codec (CUDA < SM89)."""
-    return current_platform.is_cuda() and not current_platform.has_device_capability(
-        89
-    )
+    return current_platform.is_cuda() and not current_platform.has_device_capability(89)
 
 
 def fp8_kernel_view(t: torch.Tensor) -> torch.Tensor:
@@ -112,7 +111,7 @@ def _decode_kernel(b_ptr, out_ptr, n, SCALED_FP16: tl.constexpr, BLOCK: tl.const
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     b = tl.load(b_ptr + offs, mask=mask, other=0)
-    if SCALED_FP16:
+    if SCALED_FP16:  # noqa: SIM108 (constexpr branch)
         y = e4m3_decode_fp16_scaled(b)
     else:
         y = e4m3_decode(b)
@@ -129,9 +128,7 @@ def encode_e4m3(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=torch.uint8, device=x.device)
     n = x.numel()
     if n:
-        _encode_kernel[(triton.cdiv(n, _BLOCK),)](
-            x, out, n, BLOCK=_BLOCK
-        )
+        _encode_kernel[(triton.cdiv(n, _BLOCK),)](x, out, n, BLOCK=_BLOCK)
     return out
 
 
