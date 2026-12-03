@@ -231,4 +231,18 @@ Features Index:
       - "POST /v1/steering/modules/register with kind: sae_delta | sae_full_reconstruction"
     depends_on: [activation_steering]
     doc: docs/features/sae_steering.md
+  sm8x_sparse_mla:
+    description: >
+      TRITON_MLA_SPARSE attention backend: DSA-style sparse MLA (GLM-5.3-Flash
+      NoPE 512, DeepSeek-style 576) on CUDA compute capability 8.x with a
+      bf16/fp16 KV cache, running the absorbed-MQA step on the Triton sparse
+      attention kernels shared with the ROCm backend (split-K decode,
+      single-pass prefill) with SM86-tuned tiles. Not an interpretability
+      feature; listed for the GLM-5.3-Flash on 3090 deployment.
+    entry_points:
+      - vllm/v1/attention/backends/mla/triton_mla_sparse.py (TritonMLASparseBackend)
+      - vllm/platforms/cuda.py (_get_backend_priorities, major == 8)
+      - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py (SparseAttnLaunch)
+    depends_on: []
+    doc: docs/features/sm8x_sparse_mla.md
 ```
