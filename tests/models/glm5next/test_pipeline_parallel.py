@@ -29,6 +29,17 @@ from vllm.model_executor.layers.mhc import (
 from vllm.models.glm5next.common import model as glm
 from vllm.sequence import IntermediateTensors
 
+
+
+@pytest.fixture(autouse=True)
+def _vllm_config():
+    """The mHC CustomOps read the current vLLM config when built."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):
+        yield
+
+
 N = 4  # hc_mult, as in GLM-5.3-Flash
 NUM_LAYERS = 6
 VOCAB = 97

@@ -16,6 +16,17 @@ import torch
 import vllm.model_executor.kernels.mhc  # noqa: F401  (registers the custom ops)
 from vllm.model_executor.layers.mhc import MHCFusedPostPreOp, MHCPostOp, MHCPreOp
 
+
+
+@pytest.fixture(autouse=True)
+def _vllm_config():
+    """The mHC CustomOps read the current vLLM config when built."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):
+        yield
+
+
 HC = 4
 RMS_EPS, NORM_EPS, HC_EPS, POST_MULT, REPEAT = 1e-6, 1e-5, 1e-6, 2.0, 20
 
