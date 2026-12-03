@@ -40,6 +40,7 @@ from vllm.model_executor.models.deepseek_v2 import (
 )
 from vllm.model_executor.utils import maybe_disable_graph_partition, refill_derived
 from vllm.models.glm5next.nvidia.ops.kpool_compress import fwht128_quant_fp8
+from vllm.models.glm5next.nvidia.ops.sm8x_mqa_logits import use_sm8x_indexer
 from vllm.models.glm5next.sparse_indexer import SparseAttnIndexerKpool
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv, next_power_of_2
@@ -396,8 +397,9 @@ class Indexer(nn.Module):
         # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
         # checkpoint uses index_n_heads=16. Zero-pad q and the per-head
         # weights: logits are a weights-weighted sum over heads, so
-        # zero-weight padded heads contribute exactly nothing.
-        if self.n_head < 32:
+        # zero-weight padded heads contribute exactly nothing. The SM8x
+        # Triton logits kernels take any power-of-two head count >= 16.
+        if self.n_head < 32 and not use_sm8x_indexer():
             pad = 32 - self.n_head
             q_fp8 = _pad_indexer_heads(q_fp8, pad)
             weights = _pad_indexer_heads(weights, pad)
