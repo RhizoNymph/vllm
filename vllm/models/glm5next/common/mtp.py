@@ -50,6 +50,22 @@ if typing.TYPE_CHECKING:
     from ..nvidia.specialized_decode.runtime.draft import SpecializedDraft
 
 
+def check_mtp_parallel_config(vllm_config: VllmConfig) -> None:
+    """Reject parallel layouts the MTP draft head has not been validated with.
+
+    Under pipeline parallelism the head runs on the last stage, which holds
+    neither the target's input embedding nor any of its early layers; that path
+    has never been run, so it fails here instead of producing wrong drafts.
+    """
+    pp_size = vllm_config.parallel_config.pipeline_parallel_size
+    if pp_size > 1:
+        raise NotImplementedError(
+            "GLM-5.3-Flash MTP speculative decoding does not support pipeline "
+            f"parallelism (pipeline_parallel_size={pp_size}); serve without "
+            "--speculative-config or with pipeline_parallel_size=1."
+        )
+
+
 class Glm5NextMultiTokenPredictorLayer(nn.Module):
     def __init__(self, vllm_config: VllmConfig, prefix: str) -> None:
         super().__init__()
@@ -249,6 +265,7 @@ class Glm5NextMultiTokenPredictor(nn.Module):
 class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        check_mtp_parallel_config(vllm_config)
         self.use_mega_moe = (
             vllm_config.kernel_config.moe_backend in NATIVE_MEGA_MOE_BACKENDS
         )
