@@ -30,7 +30,6 @@ from vllm.models.glm5next.common import model as glm
 from vllm.sequence import IntermediateTensors
 
 
-
 @pytest.fixture(autouse=True)
 def _vllm_config():
     """The mHC CustomOps read the current vLLM config when built."""
@@ -329,9 +328,7 @@ def test_make_empty_intermediate_tensors(mhc, expected_shape):
     mm = object.__new__(glm.Glm5NextForConditionalGeneration)
     nn.Module.__init__(mm)
     mm.language_model = causal_lm
-    from_mm = mm.make_empty_intermediate_tensors(
-        9, torch.bfloat16, torch.device("cpu")
-    )
+    from_mm = mm.make_empty_intermediate_tensors(9, torch.bfloat16, torch.device("cpu"))
     assert from_mm["hidden_states"].shape == expected_shape
 
 
@@ -346,9 +343,10 @@ def test_mtp_rejects_pipeline_parallelism():
     from vllm.models.glm5next.common import mtp
 
     def config(pp: int):
-        return SimpleNamespace(parallel_config=SimpleNamespace(pipeline_parallel_size=pp))
+        return SimpleNamespace(
+            parallel_config=SimpleNamespace(pipeline_parallel_size=pp)
+        )
 
     mtp.check_mtp_parallel_config(config(1))
     with pytest.raises(NotImplementedError, match="pipeline parallel"):
         mtp.check_mtp_parallel_config(config(3))
-

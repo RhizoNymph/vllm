@@ -17,7 +17,6 @@ import vllm.model_executor.kernels.mhc  # noqa: F401  (registers the custom ops)
 from vllm.model_executor.layers.mhc import MHCFusedPostPreOp, MHCPostOp, MHCPreOp
 
 
-
 @pytest.fixture(autouse=True)
 def _vllm_config():
     """The mHC CustomOps read the current vLLM config when built."""
