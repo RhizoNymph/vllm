@@ -231,4 +231,19 @@ Features Index:
       - "POST /v1/steering/modules/register with kind: sae_delta | sae_full_reconstruction"
     depends_on: [activation_steering]
     doc: docs/features/sae_steering.md
+  qwen4_moe:
+    description: >
+      Qwen4-35B-A3B (HF qwen4_moe / Qwen4MoeForConditionalGeneration) served
+      on the existing Qwen4Exp model: qwen4_moe configs parsed as qwen4_exp
+      with the architecture kept, registry and architecture-list entries, the
+      checkpoint's native Qwen4 tokenizer and chat encoder (tokenizer_mode
+      qwen4), and the qwen4 reasoning/tool parsers. Port of upstream
+      937ab3837e's functional parts.
+    entry_points:
+      - vllm/transformers_utils/config.py (HFConfigParser.parse, qwen4_moe)
+      - vllm/renderers/qwen4.py (Qwen4Renderer)
+      - vllm/parser/qwen4.py (Qwen4Parser)
+      - "--reasoning-parser qwen4 / --tool-call-parser qwen4"
+    depends_on: []
+    doc: docs/features/qwen4_moe.md
 ```
