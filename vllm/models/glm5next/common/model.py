@@ -805,7 +805,10 @@ class Glm5NextDecoderLayer(nn.Module):
         # mHC start. `post`/`comb` carry the previous layer's deferred
         # hc_post inputs (its ffn-pre outputs); when present, fuse that
         # hc_post with this layer's attn hc_pre into one kernel (inter-layer
-        # fusion). Layer 0 has no incoming state -> standalone hc_pre.
+        # fusion). Without them -> standalone hc_pre on `hidden_states`, which
+        # is the token embedding [T, H] at layer 0 (expanded here) and the
+        # completed residual stream [T, hc_mult, H] at the first layer of a
+        # later pipeline stage (see Glm5NextModel.forward).
         x = hidden_states
         if post is None:
             if self.layer_idx == 0:
@@ -1032,7 +1035,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         # One steering_index shared by every steerable layer, so the runner's
         # per-step token->row map reaches all of them (no-op without steering).
         share_steering_index_across_layers(list(self.layers))
-        self._aux_post_op = MHCPostOp()
+        # Completes a deferred mHC hc_post outside the layers: for EAGLE aux
+        # hidden states and at a pipeline stage boundary.
+        self._hc_post_op = MHCPostOp()
         # The active slice is fixed after construction; cache it so forward
         # doesn't rebuild the slice (a fresh list) every step.
         self._active_layers = self.layers[self.start_layer : self.end_layer]
@@ -1071,13 +1076,35 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         mHC layers defer their final `hc_post` into the next layer's fused
         pre-op, so `hidden_states` holds the raw layer output while the
         widened stream is completed here and contracted back to
-        `hidden_size`. Non-mHC layers already return the summed stream.
+        `hidden_size`. Non-mHC layers already return the summed stream, and a
+        later pipeline stage receives the completed stream.
         """
         if post is None:
+            if hidden_states.dim() == 3:
+                return hc_contract(hidden_states, self.config.hc_mult)
             return hidden_states
         assert residual is not None and comb is not None
-        completed = self._aux_post_op(hidden_states, residual, post, comb)
+        completed = self._hc_post_op(hidden_states, residual, post, comb)
         return hc_contract(completed, self.config.hc_mult)
+
+    def make_empty_intermediate_tensors(
+        self,
+        batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> IntermediateTensors:
+        """What a pipeline stage receives: the residual stream entering its
+        first layer, [T, hc_mult, H] with mHC and [T, H] without."""
+        streams = (self.config.hc_mult,) if self.config.mhc else ()
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(
+                    (batch_size, *streams, self.config.hidden_size),
+                    dtype=dtype,
+                    device=device,
+                )
+            }
+        )
 
     def forward(
         self,
@@ -1086,23 +1113,21 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs,
-    ) -> torch.Tensor:
-        if get_pp_group().is_first_rank:
+    ) -> torch.Tensor | IntermediateTensors:
+        pp_group = get_pp_group()
+        if pp_group.is_first_rank:
             if inputs_embeds is not None:
                 hidden_states = inputs_embeds
             else:
                 hidden_states = self.embed_input_ids(input_ids)
-            residual = None
-            post = None
-            comb = None
         else:
+            # The completed residual stream; this stage's first layer starts
+            # with no deferred state (standalone hc_pre with mHC).
             assert intermediate_tensors is not None
             hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
-            # post/comb (deferred mHC hc_post state) are not propagated across
-            # PP ranks; the receiving rank's first mHC layer uses standalone pre.
-            post = None
-            comb = None
+        residual = None
+        post = None
+        comb = None
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
@@ -1121,15 +1146,17 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 positions, hidden_states, residual, post, comb
             )
 
-        if not get_pp_group().is_last_rank:
-            # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),
-            # so this branch is not exercised. post/comb are the deferred
-            # hc_post state of this rank's last mHC layer; a future PP path
-            # would need to propagate them, but for now they are dropped (the
-            # receiving rank's first layer would fall back to standalone pre).
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
-            )
+        if not pp_group.is_last_rank:
+            # The last mHC layer of this stage deferred its hc_post into a
+            # next layer that lives on the next stage: complete it here and
+            # send only the [T, hc_mult, H] residual stream. Non-mHC layers
+            # return the summed [T, H] stream; their residual is not needed.
+            if post is not None:
+                assert residual is not None and comb is not None
+                hidden_states = self._hc_post_op(hidden_states, residual, post, comb)
+            if self.is_sequence_parallel:
+                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            return IntermediateTensors({"hidden_states": hidden_states})
 
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
@@ -1433,6 +1460,14 @@ class Glm5NextForCausalLM(
     ]:
         return MambaStateCopyFuncCalculator.kda_state_copy_func()
 
+    def make_empty_intermediate_tensors(
+        self,
+        batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> IntermediateTensors:
+        return self.model.make_empty_intermediate_tensors(batch_size, dtype, device)
+
     def compute_logits(
         self,
         hidden_states: torch.Tensor,
@@ -1583,9 +1618,16 @@ class Glm5NextForConditionalGeneration(
 
         self.set_moe_parameters()
 
-        # Glm5NextForCausalLM does not implement make_empty_intermediate_tensors,
-        # so pipeline parallelism is gated off (consistent with the text-only
-        # model) and we intentionally do not alias it here.
+    def make_empty_intermediate_tensors(
+        self,
+        batch_size: int,
+        dtype: torch.dtype,
+        device: torch.device,
+    ) -> IntermediateTensors:
+        # Glm4vForConditionalGeneration aliases this in the __init__ skipped above.
+        return self.language_model.make_empty_intermediate_tensors(
+            batch_size, dtype, device
+        )
 
     def get_model_state_cls(self) -> "type[ModelState]":
         return self.language_model.get_model_state_cls()

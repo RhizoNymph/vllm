@@ -255,14 +255,12 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device 
                 ).copy_(p.data)
 
             # parameter is UVA offloaded, but was replaced with a new device tensor
-            # re-offload it to CPU using UVA
+            # re-offload it to CPU using UVA; the view pins exactly nbytes of an
+            # unpinned tensor (pin_memory=True rounds up to a power of two)
             if name in uva_offloaded_parameters and not getattr(
                 p, "_vllm_is_uva_offloaded", False
             ):
-                cpu_data = torch.empty_like(
-                    p.data, device="cpu", pin_memory=use_pin_memory
-                ).copy_(p.data)
-                p.data = get_accelerator_view_from_cpu_tensor(cpu_data)
+                p.data = get_accelerator_view_from_cpu_tensor(p.data.to("cpu"))
                 p._vllm_is_uva_offloaded = True
 
 
