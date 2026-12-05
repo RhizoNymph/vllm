@@ -246,4 +246,45 @@ Features Index:
       - "--reasoning-parser qwen4 / --tool-call-parser qwen4"
     depends_on: []
     doc: docs/features/qwen4_moe.md
+  sm8x_sparse_mla:
+    description: >
+      TRITON_MLA_SPARSE attention backend: DSA-style sparse MLA (GLM-5.3-Flash
+      NoPE 512, DeepSeek-style 576) on CUDA compute capability 8.x with a
+      bf16/fp16 KV cache, running the absorbed-MQA step on the Triton sparse
+      attention kernels shared with the ROCm backend (split-K decode,
+      single-pass prefill) with SM86-tuned tiles. Not an interpretability
+      feature; listed for the GLM-5.3-Flash on 3090 deployment.
+    entry_points:
+      - vllm/v1/attention/backends/mla/triton_mla_sparse.py (TritonMLASparseBackend)
+      - vllm/platforms/cuda.py (_get_backend_priorities, major == 8)
+      - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py (SparseAttnLaunch)
+    depends_on: []
+    doc: docs/features/sm8x_sparse_mla.md
+  glm5next_pipeline_parallel:
+    description: >
+      Pipeline parallelism for GLM-5.3-Flash (glm5next): a non-last stage
+      completes its last mHC layer's deferred hc_post and sends the
+      [T, hc_mult, H] residual stream; the next stage's first layer runs a
+      standalone hc_pre on it. MTP rejects PP; the mHC native ops apply the
+      fused RMSNorm weight.
+    entry_points:
+      - vllm/models/glm5next/common/model.py (Glm5NextModel.forward, make_empty_intermediate_tensors)
+      - vllm/models/glm5next/common/mtp.py (check_mtp_parallel_config)
+      - vllm/model_executor/layers/mhc.py (MHCPreOp, MHCFusedPostPreOp forward_native)
+    depends_on: []
+    doc: docs/features/glm5next_pipeline_parallel.md
+  glm5next_sm8x_indexer:
+    description: >
+      The GLM-5.3-Flash kpool sparse-attention indexer on CUDA below SM90
+      without DeepGEMM, and below SM89 without hardware fp8: a software e4m3
+      codec (bit-identical to torch's saturating cast) for the kpool / FWHT
+      cache-writing Triton kernels, and Triton prefill / paged-decode MQA
+      logits kernels on the e4m3 bytes in place of DeepGEMM's. Cache format
+      and top-k index interface unchanged; selected by device capability.
+    entry_points:
+      - vllm/models/glm5next/nvidia/sparse_indexer.py (SparseAttnIndexerKpool)
+      - vllm/models/glm5next/nvidia/ops/sm8x_mqa_logits.py (sm8x_mqa_logits, sm8x_paged_mqa_logits)
+      - vllm/models/glm5next/nvidia/ops/fp8_e4m3_sw.py (e4m3_encode, store_e4m3)
+    depends_on: []
+    doc: docs/features/glm5next_sm8x_indexer.md
 ```

@@ -36,6 +36,11 @@ from vllm.models.glm5next.common.sparse_indexer import (
     kv_cache_as_quant_view,
 )
 from vllm.models.glm5next.nvidia.ops import kpool_compress as kpool_ops
+from vllm.models.glm5next.nvidia.ops.sm8x_mqa_logits import (
+    sm8x_mqa_logits,
+    sm8x_paged_mqa_logits,
+    use_sm8x_indexer,
+)
 from vllm.platforms import current_platform
 from vllm.utils.deep_gemm import (
     fp8_fp4_mqa_logits,
@@ -457,8 +462,19 @@ def sparse_attn_indexer_kpool(
                     )
                     # Compressed: row i starts at K position cu_seqlen_ks[i].
                     row_ends = cu_seqlen_ke[rows] - cu_seqlen_ks[rows]
-                    logits = as_fp32_logits(
-                        fp8_fp4_mqa_logits(
+                    if use_sm8x_indexer():
+                        # No DeepGEMM below SM90: Triton on the e4m3 bytes.
+                        raw_logits = sm8x_mqa_logits(
+                            q_slice_cast[rows],
+                            k_quant_cast,
+                            k_scale_cast,
+                            chunk_weights,
+                            cu_seqlen_ks[rows],
+                            cu_seqlen_ke[rows],
+                            chunk.max_seqlen_k,
+                        )
+                    else:
+                        raw_logits = fp8_fp4_mqa_logits(
                             (q_slice_cast[rows], q_scale_rows),
                             (k_quant_cast, k_scale_cast),
                             chunk_weights,
@@ -466,9 +482,8 @@ def sparse_attn_indexer_kpool(
                             cu_seqlen_ke[rows],
                             chunk.max_seqlen_k,
                             logits_dtype=logits_dtype,
-                        ),
-                        row_ends,
-                    )
+                        )
+                    logits = as_fp32_logits(raw_logits, row_ends)
                     if logits.shape[1] == 0:
                         topk_dst[rows].fill_(-1)
                     else:
@@ -653,6 +668,15 @@ def sparse_attn_indexer_kpool(
                 padded_q_scale = pack_seq_triton(
                     q_scale[:num_decode_tokens], decode_lens, pad_value=0
                 )
+            elif use_sm8x_indexer():
+                # Pack the e4m3 bytes: Triton has no fp8e4nv below SM89, and
+                # zero bytes are exact padding (the padded rows are dropped).
+                padded_q_quant_decode_tokens = pack_seq_triton(
+                    q_quant[:num_decode_tokens].view(torch.uint8),
+                    decode_lens,
+                    pad_value=0,
+                )
+                padded_q_scale = None
             else:
                 padded_q_quant_decode_tokens = pack_seq_triton(
                     q_quant[:num_decode_tokens], decode_lens
@@ -691,9 +715,20 @@ def sparse_attn_indexer_kpool(
             padded_weights[:num_padded_tokens],
             logits_dtype,
         )
-        # SM100 decode is varlen: one row and context length per token.
-        logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
-            fp8_fp4_paged_mqa_logits(
+        if use_sm8x_indexer():
+            # No DeepGEMM below SM90: Triton on the e4m3 bytes, fp32 logits.
+            assert decode_metadata.indices is None
+            raw_logits = sm8x_paged_mqa_logits(
+                padded_q_quant_cast,
+                kv_cache,
+                decode_weights,
+                seq_lens,
+                decode_metadata.block_table,
+                max_pool_len,
+            )
+        else:
+            # SM100 decode is varlen: one row and context length per token.
+            raw_logits = fp8_fp4_paged_mqa_logits(
                 (padded_q_quant_cast, padded_q_scale),
                 kv_cache,
                 decode_weights,
@@ -703,8 +738,9 @@ def sparse_attn_indexer_kpool(
                 max_model_len=max_pool_len,
                 logits_dtype=logits_dtype,
                 indices=decode_metadata.indices,
-            ),
-            seq_lens.view(-1),
+            )
+        logits = (as_fp32_logits if kpool_stage is None else kpool_stage.upcast)(
+            raw_logits, seq_lens.view(-1)
         )
         num_rows = logits.shape[0]
         # kpool: logits are pool-granular -> select topk_tokens//kpool pools,
@@ -836,7 +872,15 @@ class SparseAttnIndexerKpool(CustomOp):
         self.topk_indices_buffer = topk_indices_buffer
         self.skip_k_cache_insert = skip_k_cache_insert
         self.use_fp4_cache = use_fp4_cache
-        if current_platform.is_cuda() and not has_deep_gemm():
+        if use_sm8x_indexer():
+            # Below SM90 the MQA logits run as Triton kernels on the e4m3
+            # bytes (sm8x_mqa_logits), which only read the FP8 cache.
+            if use_fp4_cache:
+                raise NotImplementedError(
+                    "The MXFP4 indexer cache needs DeepGEMM (SM100); below SM90 "
+                    "only the FP8 indexer cache is supported."
+                )
+        elif current_platform.is_cuda() and not has_deep_gemm():
             raise RuntimeError(
                 "Sparse Attention Indexer CUDA op requires DeepGEMM to be installed."
             )
