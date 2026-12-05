@@ -231,4 +231,18 @@ Features Index:
       - "POST /v1/steering/modules/register with kind: sae_delta | sae_full_reconstruction"
     depends_on: [activation_steering]
     doc: docs/features/sae_steering.md
+  glm5next_sm8x_indexer:
+    description: >
+      The GLM-5.3-Flash kpool sparse-attention indexer on CUDA below SM90
+      without DeepGEMM, and below SM89 without hardware fp8: a software e4m3
+      codec (bit-identical to torch's saturating cast) for the kpool / FWHT
+      cache-writing Triton kernels, and Triton prefill / paged-decode MQA
+      logits kernels on the e4m3 bytes in place of DeepGEMM's. Cache format
+      and top-k index interface unchanged; selected by device capability.
+    entry_points:
+      - vllm/models/glm5next/nvidia/sparse_indexer.py (SparseAttnIndexerKpool)
+      - vllm/models/glm5next/nvidia/ops/sm8x_mqa_logits.py (sm8x_mqa_logits, sm8x_paged_mqa_logits)
+      - vllm/models/glm5next/nvidia/ops/fp8_e4m3_sw.py (e4m3_encode, store_e4m3)
+    depends_on: []
+    doc: docs/features/glm5next_sm8x_indexer.md
 ```
