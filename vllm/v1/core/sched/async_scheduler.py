@@ -14,6 +14,8 @@ class AsyncScheduler(Scheduler):
         self.decode_stagger = self.parallel_config.pipeline_parallel_size
         if current_platform.is_xpu() and not envs.VLLM_XPU_PP_MICROBATCH:
             self.decode_stagger = 1
+        if self.decode_stagger > 1 and envs.VLLM_PP_DECODE_BALANCE:
+            self.decode_balance_window = self.decode_stagger
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
