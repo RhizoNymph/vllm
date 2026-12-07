@@ -121,6 +121,23 @@ def _remap_mtp_weight_name(name: str) -> str | None:
     return None
 
 
+def _draft_quant_config(vllm_config: VllmConfig):
+    """The draft's quant config, or the target's when a GGUF loader filled it.
+
+    The GGUF loader registers the draft's per-tensor storage (unquantized
+    modules, expert specs) on ``vllm_config.quant_config`` before building the
+    model; a freshly built draft config of the same type would drop it.
+    """
+    draft_quant_config = get_draft_quant_config(vllm_config)
+    if (
+        vllm_config.load_config.load_format == "gguf"
+        and draft_quant_config is not None
+        and type(draft_quant_config) is type(vllm_config.quant_config)
+    ):
+        return vllm_config.quant_config
+    return draft_quant_config
+
+
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
@@ -131,7 +148,7 @@ def _make_draft_vllm_config(
     if speculative_config is None or speculative_config.draft_model_config is None:
         raise ValueError("speculative_config.draft_model_config must be set")
 
-    draft_quant_config = get_draft_quant_config(vllm_config)
+    draft_quant_config = _draft_quant_config(vllm_config)
 
     # inject packed and ignored modules to the quantization config of draft model
     if draft_quant_config is not None:
@@ -444,6 +461,10 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
+        if vllm_config.parallel_config.pipeline_parallel_size > 1:
+            # The draft runs on the last PP stage, which holds no target input
+            # embedding: keep (and load) the draft's own.
+            self.has_own_embed_tokens = True
         self.set_moe_parameters(self.model.layers)
         enable_qwen4_exp_low_latency_gemm(self, vllm_config.model_config.dtype)
 
