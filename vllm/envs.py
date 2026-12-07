@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     VLLM_XLA_CHECK_RECOMPILATION: bool = False
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
+    VLLM_MTP_DRAFT_VOCAB_SIZE: int = 0
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_XPU_PP_MICROBATCH: bool = True
@@ -1145,6 +1146,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "512")
     ),
+    # Qwen4Exp MTP drafts score only token ids below this (plus the special
+    # tokens at the end of the vocabulary) instead of the whole LM head, which
+    # dominates a draft step. Verification still uses the full vocabulary, so
+    # outputs do not change; tokens outside the subset are never drafted.
+    # 0 (default) drafts over the full vocabulary.
+    "VLLM_MTP_DRAFT_VOCAB_SIZE": lambda: int(os.getenv("VLLM_MTP_DRAFT_VOCAB_SIZE", "0")),
     # Per-chunk decode logits budget (MiB) for the SM100 sparse indexer;
     # 0 disables decode chunking.
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(

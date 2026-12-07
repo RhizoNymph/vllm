@@ -138,6 +138,64 @@ def _draft_quant_config(vllm_config: VllmConfig):
     return draft_quant_config
 
 
+def _draft_vocab_ranges(
+    config: Qwen4ExpTextConfig, subset: int, tp_size: int
+) -> tuple[tuple[int, int], ...] | None:
+    """Row ranges of the LM head a draft step scores, or None for all of it.
+
+    ``[0, subset)`` (BPE ids are roughly in merge order, so the low ids are the
+    common tokens) plus the special tokens from the first of bos/eos/pad up,
+    so the draft can still propose end-of-turn and the thinking/tool markers.
+    Only with an unsharded head (tensor parallel size 1).
+    """
+    vocab = config.vocab_size
+    if subset <= 0 or subset >= vocab or tp_size != 1:
+        return None
+    special = []
+    for name in ("bos_token_id", "eos_token_id", "pad_token_id"):
+        ids = getattr(config, name, None)
+        for i in ids if isinstance(ids, (list, tuple)) else [ids]:
+            if isinstance(i, int) and subset <= i < vocab:
+                special.append(i)
+    if not special:
+        return ((0, subset),)
+    return ((0, subset), (min(special), vocab))
+
+
+def _subset_logits(
+    lm_head: nn.Module,
+    hidden_states: torch.Tensor,
+    ranges: tuple[tuple[int, int], ...],
+    vocab_size: int,
+) -> torch.Tensor | None:
+    """Logits over ``ranges`` of the LM head rows, -inf elsewhere.
+
+    Handles an unquantized head and a GGUF one (packed rows, scored with the
+    GGUF plugin's ``_fused_mul_mat_gguf`` op); None for any other head, whose
+    caller then scores the full vocabulary.
+    """
+    weight = lm_head.weight
+    weight_type = getattr(getattr(lm_head, "weight_type", None), "weight_type", None)
+    if weight_type is not None:
+        op = getattr(torch.ops.vllm, "_fused_mul_mat_gguf", None)
+        if op is None:
+            return None
+
+        def rows(x, start, end):
+            return op(x, weight[start:end], int(weight_type))
+    elif getattr(lm_head, "quant_method", None) is None or weight.dtype.is_floating_point:
+
+        def rows(x, start, end):
+            return torch.nn.functional.linear(x, weight[start:end])
+    else:
+        return None
+    x = hidden_states.reshape(-1, hidden_states.shape[-1])
+    out = x.new_full((x.shape[0], vocab_size), float("-inf"))
+    for start, end in ranges:
+        out[:, start:end] = rows(x, start, end)
+    return out
+
+
 def _make_draft_vllm_config(
     vllm_config: VllmConfig,
     mtp_start_layer_idx: int,
@@ -458,6 +516,11 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
             )
 
         self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.draft_vocab_ranges = _draft_vocab_ranges(
+            config,
+            envs.VLLM_MTP_DRAFT_VOCAB_SIZE,
+            vllm_config.parallel_config.tensor_parallel_size,
+        )
         self.make_empty_intermediate_tensors = (
             self.model.make_empty_intermediate_tensors
         )
@@ -492,6 +555,11 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
     def compute_logits(
         self, hidden_states: torch.Tensor, spec_step_idx: int = 0
     ) -> torch.Tensor | None:
+        if self.draft_vocab_ranges is not None:
+            logits = _subset_logits(self.lm_head, hidden_states, self.draft_vocab_ranges,
+                                    self.config.vocab_size)
+            if logits is not None:
+                return logits
         return self.logits_processor(self.lm_head, hidden_states)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
