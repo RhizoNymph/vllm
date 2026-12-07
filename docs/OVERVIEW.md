@@ -238,12 +238,15 @@ Features Index:
       with the architecture kept, registry and architecture-list entries, the
       checkpoint's native Qwen4 tokenizer and chat encoder (tokenizer_mode
       qwen4), and the qwen4 reasoning/tool parsers. Port of upstream
-      937ab3837e's functional parts.
+      937ab3837e's functional parts. MTP drafts from GGUFs under pipeline
+      parallelism, optionally scoring a vocabulary subset
+      (VLLM_MTP_DRAFT_VOCAB_SIZE).
     entry_points:
       - vllm/transformers_utils/config.py (HFConfigParser.parse, qwen4_moe)
       - vllm/renderers/qwen4.py (Qwen4Renderer)
       - vllm/parser/qwen4.py (Qwen4Parser)
       - "--reasoning-parser qwen4 / --tool-call-parser qwen4"
+      - vllm/models/qwen4_exp/nvidia/mtp.py (Qwen4ExpMTP.compute_logits)
     depends_on: []
     doc: docs/features/qwen4_moe.md
   sm8x_sparse_mla:
