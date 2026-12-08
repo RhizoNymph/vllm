@@ -276,6 +276,19 @@ Features Index:
       - vllm/model_executor/layers/mhc.py (MHCPreOp, MHCFusedPostPreOp forward_native)
     depends_on: []
     doc: docs/features/glm5next_pipeline_parallel.md
+  pp_decode_balance:
+    description: >
+      Under async scheduling with pipeline parallelism, spreads decode
+      requests evenly over the in-flight microbatches: a decode is deferred
+      by a step while the current step holds more decodes than the lightest
+      upcoming one, so streams that start together stop sharing one
+      microbatch (4 streams on 3 stages: 2/1/1 instead of 4/0/0).
+    entry_points:
+      - vllm/v1/core/sched/scheduler.py (_DecodeBalancer, Scheduler._decode_balancer)
+      - vllm/v1/core/sched/async_scheduler.py (decode_balance_window)
+      - vllm/envs.py (VLLM_PP_DECODE_BALANCE)
+    depends_on: []
+    doc: docs/features/pp_decode_balance.md
   glm5next_sm8x_indexer:
     description: >
       The GLM-5.3-Flash kpool sparse-attention indexer on CUDA below SM90
