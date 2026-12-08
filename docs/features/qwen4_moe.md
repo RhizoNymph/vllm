@@ -97,3 +97,24 @@ Qwen/Qwen4-35B-A3B` supplies config and tokenizer; the plugin keeps the
   `--trust-remote-code`).
 * Transformers is pinned below its first `qwen4_moe` release; remove the
   config adapter once the pinned version parses `qwen4_moe` itself.
+
+## MTP speculative decoding from a GGUF
+
+`--speculative-config '{"method":"mtp","num_speculative_tokens":2}'` drafts
+with the checkpoint's MTP block (`Qwen4ExpMTP`, `vllm/models/qwen4_exp/nvidia/mtp.py`).
+With the GGUF plugin the block is `blk.<num_hidden_layers>` of the same file
+and the plugin's `Qwen4ExpMtpGGUFAdapter` maps it. Two things in `mtp.py`
+make that work:
+
+* `_draft_quant_config` returns the target's `vllm_config.quant_config` when
+  the load format is `gguf` and the draft config would be the same type: the
+  GGUF loader registers the draft's unquantized modules and expert specs on
+  that object before the model is built, and a freshly built draft config
+  would drop them (the indexer's bf16 `index_qk_proj` then gets a GGUF method).
+* Under pipeline parallelism the draft runs on the last stage, which has no
+  target input embedding, so `Qwen4ExpMTP` sets `has_own_embed_tokens` and
+  loads its own; the LM head is still shared from the target.
+
+Measured on 2x RTX 3090 (PP=2): k=2 accepts ~60% of drafts and lifts
+single-stream decode by ~45%; k=3 is slower than k=2. Greedy outputs drift
+within the batch-shape noise of the non-speculative path.
