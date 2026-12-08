@@ -118,3 +118,26 @@ make that work:
 Measured on 2x RTX 3090 (PP=2): k=2 accepts ~60% of drafts and lifts
 single-stream decode by ~45%; k=3 is slower than k=2. Greedy outputs drift
 within the batch-shape noise of the non-speculative path.
+
+### Drafting over a vocabulary subset
+
+The draft's LM head dominates a draft step (Qwen3.8-Flash-Next: Q6_K
+[248320 x 2560], ~0.74 ms of ~1.3 ms per draft token on an RTX 3090).
+`VLLM_MTP_DRAFT_VOCAB_SIZE=N` (envs.py, default 0 = off) makes
+`Qwen4ExpMTP.compute_logits` score only LM head rows `[0, N)` plus the special
+tokens from the first of bos/eos/pad to the end of the vocabulary
+(`_draft_vocab_ranges`; end of turn, thinking and tool markers live there),
+with -inf for every other id (`_subset_logits`). It works on an unquantized
+head (`F.linear` on row slices) and a GGUF one (the plugin's
+`_fused_mul_mat_gguf` op on packed row slices); any other head, or tensor
+parallelism > 1, keeps the full vocabulary.
+
+Only drafting changes: the target verifies against its full vocabulary, so the
+output is unchanged; a token outside the subset is simply never drafted (that
+position is rejected). BPE ids are roughly in merge order, so low ids are the
+common ones: Qwen3.8's tokenizer keeps 90% of code tokens and 74% of an
+English chat turn below 32768, 98% / 86% below 65536 (CJK text is mostly above
+131072). Flash-Next, PP=3, k=2, N=32768: single stream 103 -> 109 tok/s with
+acceptance unchanged on English prose.
+
+Tests: `tests/models/qwen4_exp/test_mtp_draft_vocab.py`.

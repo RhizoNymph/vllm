@@ -238,12 +238,15 @@ Features Index:
       with the architecture kept, registry and architecture-list entries, the
       checkpoint's native Qwen4 tokenizer and chat encoder (tokenizer_mode
       qwen4), and the qwen4 reasoning/tool parsers. Port of upstream
-      937ab3837e's functional parts.
+      937ab3837e's functional parts. MTP drafts from GGUFs under pipeline
+      parallelism, optionally scoring a vocabulary subset
+      (VLLM_MTP_DRAFT_VOCAB_SIZE).
     entry_points:
       - vllm/transformers_utils/config.py (HFConfigParser.parse, qwen4_moe)
       - vllm/renderers/qwen4.py (Qwen4Renderer)
       - vllm/parser/qwen4.py (Qwen4Parser)
       - "--reasoning-parser qwen4 / --tool-call-parser qwen4"
+      - vllm/models/qwen4_exp/nvidia/mtp.py (Qwen4ExpMTP.compute_logits)
     depends_on: []
     doc: docs/features/qwen4_moe.md
   sm8x_sparse_mla:
@@ -273,6 +276,19 @@ Features Index:
       - vllm/model_executor/layers/mhc.py (MHCPreOp, MHCFusedPostPreOp forward_native)
     depends_on: []
     doc: docs/features/glm5next_pipeline_parallel.md
+  pp_decode_balance:
+    description: >
+      Under async scheduling with pipeline parallelism, spreads decode
+      requests evenly over the in-flight microbatches: a decode is deferred
+      by a step while the current step holds more decodes than the lightest
+      upcoming one, so streams that start together stop sharing one
+      microbatch (4 streams on 3 stages: 2/1/1 instead of 4/0/0).
+    entry_points:
+      - vllm/v1/core/sched/scheduler.py (_DecodeBalancer, Scheduler._decode_balancer)
+      - vllm/v1/core/sched/async_scheduler.py (decode_balance_window)
+      - vllm/envs.py (VLLM_PP_DECODE_BALANCE)
+    depends_on: []
+    doc: docs/features/pp_decode_balance.md
   glm5next_sm8x_indexer:
     description: >
       The GLM-5.3-Flash kpool sparse-attention indexer on CUDA below SM90

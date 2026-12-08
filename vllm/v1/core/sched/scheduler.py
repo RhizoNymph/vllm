@@ -93,6 +93,29 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+class _DecodeBalancer:
+    """Per-step decode admission for PP decode balancing.
+
+    `loads[i]` counts the decodes already due `i + 1` steps from now. Each
+    `defer()` call asks about the next eligible decode: it is admitted unless
+    this step already holds at least one decode and more than the lightest
+    upcoming step, in which case it moves to the next step (adding to its load).
+    """
+
+    __slots__ = ("loads", "admitted")
+
+    def __init__(self, loads: list[int]) -> None:
+        self.loads = loads
+        self.admitted = 0
+
+    def defer(self) -> bool:
+        if self.admitted > 0 and self.admitted > min(self.loads):
+            self.loads[0] += 1
+            return True
+        self.admitted += 1
+        return False
+
+
 class Scheduler(SchedulerInterface):
     def __init__(
         self,
@@ -420,6 +443,9 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        # PP decode balancing window (steps); 0 = off. The async scheduler sets
+        # it to the pipeline depth (see `_decode_balancer`).
+        self.decode_balance_window = 0
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -567,6 +593,36 @@ class Scheduler(SchedulerInterface):
         return max(
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
+
+    def _decode_balancer(self) -> "_DecodeBalancer | None":
+        """Spread decode requests evenly over the pipeline's microbatches.
+
+        Under PP with async scheduling a request decodes every `pp_size` steps,
+        so requests that start together stay in one microbatch for good: with
+        four streams over three stages, one step carries all of them while the
+        other two microbatches are empty, and the pipeline runs one batch at a
+        time. The balancer defers a decode by one step while the current step
+        already holds more decodes than the lightest of the next `window - 1`
+        steps; a deferred request then stays in its new phase. Deferring never
+        breaks the cadence: a request may decode any time at least `pp_size`
+        steps after its previous decode.
+        """
+        window = self.decode_balance_window
+        if window <= 1:
+            return None
+        loads = [0] * (window - 1)
+        num_eligible = 0
+        for request in self.running:
+            if request.is_prefill_chunk:
+                continue
+            ahead = request.next_decode_eligible_step - self.current_step
+            if ahead <= 0:
+                num_eligible += 1
+            elif ahead < window:
+                loads[ahead - 1] += 1
+        if num_eligible <= 1:
+            return None
+        return _DecodeBalancer(loads)
 
     def _mamba_block_aligned_split(
         self,
@@ -931,6 +987,8 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        decode_balancer = self._decode_balancer()
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -957,6 +1015,16 @@ class Scheduler(SchedulerInterface):
             if self.current_step < request.next_decode_eligible_step:
                 # PP+async: enforce `pp_size` steps between same-req decodes
                 # to match worker-side sampled-tokens broadcast slot ring cadence.
+                req_index += 1
+                continue
+
+            if (
+                decode_balancer is not None
+                and not request.is_prefill_chunk
+                and decode_balancer.defer()
+            ):
+                # PP decode balancing: run this decode one step later, in a
+                # less loaded microbatch.
                 req_index += 1
                 continue
 
