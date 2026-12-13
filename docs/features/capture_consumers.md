@@ -509,7 +509,8 @@ with global specs.
 
 ### OpenAI-compatible API
 
-Send the per-request spec in the `extra_body.capture` field:
+Send the per-request spec in the top-level `capture` field of the request
+body (with the OpenAI SDK, pass it through `extra_body`):
 
 ```python
 import httpx
@@ -519,15 +520,13 @@ response = httpx.post(
     json={
         "model": "meta-llama/Llama-3-8B",
         "messages": [{"role": "user", "content": "What is the capital of France?"}],
-        "extra_body": {
-            "capture": {
-                "filesystem": {
-                    "request_id": "probe_train_0001",
-                    "tag": "capital-probe",
-                    "hooks": {"post_block": [12, 16, 20, 24]},
-                    "positions": "last_prompt",
-                    "layout": "packed",
-                },
+        "capture": {
+            "filesystem": {
+                "request_id": "probe_train_0001",
+                "tag": "capital-probe",
+                "hooks": {"post_block": [12, 16, 20, 24]},
+                "positions": "last_prompt",
+                "layout": "packed",
             },
         },
     },
