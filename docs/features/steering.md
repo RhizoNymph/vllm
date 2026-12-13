@@ -1043,17 +1043,33 @@ provided, the named module's vectors are merged with inline vectors
 per-tier before being processed:
 
 ```python
+import base64
+
+import numpy as np
+
+extra = np.asarray([[0.05, 0.1, 0.15]], dtype=np.float32)  # (num_layers, hidden_size)
+
 response = client.chat.completions.create(
     model="google/gemma-3-4b-it",
     messages=[{"role": "user", "content": "Write a poem"}],
     extra_body={
         "steering_name": "creativity",
         "steering_vectors": {
-            "post_block": {15: [0.05, 0.1, 0.15]},
+            "post_block": {
+                "dtype": str(extra.dtype),
+                "shape": list(extra.shape),
+                "layer_indices": [15],
+                "data": base64.b64encode(extra.tobytes()).decode("ascii"),
+            },
         },
     },
 )
 ```
+
+Over HTTP, per-request `steering_vectors` (and the prefill/decode tiers)
+take only the packed shape shown above; the `{layer: [floats]}` form is
+for named-module registration, `/v1/steering/set` and in-process
+`SamplingParams`.
 
 In this example, the effective base vectors are `creativity.vectors + inline steering_vectors` (additive per hook/layer).
 
