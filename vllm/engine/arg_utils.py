@@ -879,6 +879,11 @@ class EngineArgs:
     # ``all`` forms can reserve a lot of VRAM (logged at startup).
     capture_graphsafe_keys: list[str] | None = None
 
+    # ``--interp-site`` allowlist (``layer:hook`` shorthands, see
+    # ``vllm.config.interp_sites``). Steering/patch/clamp buffers and capture
+    # ops attach only at these sites; ``None`` allows every site.
+    interp_sites: list[str] | None = None
+
     # Programmatic override: Python callers (``LLM(capture_consumers=[...])``)
     # pre-build a ``CaptureConsumersConfig`` directly and skip the CLI
     # shorthand parser. When set, takes precedence over ``capture_consumers``.
@@ -1982,6 +1987,20 @@ class EngineArgs:
             **steering_kwargs["declarative_probe_sites"],
         )
         steering_group.add_argument(
+            "--interp-site",
+            dest="interp_sites",
+            action="append",
+            default=None,
+            metavar="LAYER:HOOK",
+            help="Allow steering, patching, clamping and capture only at this "
+            "(layer, hook) site; every other site gets no buffers and no ops, "
+            "so it costs no KV-cache memory. LAYER may be an index, a range "
+            "'A-B' or 'all'; HOOK a hook name or 'all' (e.g. "
+            "--interp-site 18:post_block, --interp-site all:post_block). "
+            "Requests naming other sites are rejected. Repeat for multiple "
+            "sites. Unset (the default) allows every site.",
+        )
+        steering_group.add_argument(
             "--sae-spare-slot-sites",
             **steering_kwargs["sae_spare_slot_sites"],
         )
@@ -3041,6 +3060,14 @@ class EngineArgs:
             else None
         )
 
+        interp_sites = None
+        if self.interp_sites:
+            from vllm.config.interp_sites import parse_interp_sites
+
+            interp_sites = parse_interp_sites(
+                self.interp_sites, model_config.hf_text_config.num_hidden_layers
+            )
+
         patch_config = (
             PatchConfig(
                 max_patch_slots=self.max_patch_slots,
@@ -3429,6 +3456,7 @@ class EngineArgs:
             capture_consumers_config=capture_consumers_config,
             steering_config=steering_config,
             patch_config=patch_config,
+            interp_sites=interp_sites,
             speculative_config=speculative_config,
             watermark_config=watermark_config,
             diffusion_config=diffusion_config,

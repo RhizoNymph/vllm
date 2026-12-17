@@ -27,6 +27,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.config.interp_sites import InterpSites
 
 
 class SteeringHookPoint(str, Enum):
@@ -246,6 +247,35 @@ def _maybe_apply_layer_sae(
     return hidden_states
 
 
+def _current_interp_sites() -> "InterpSites | None":
+    """The ``--interp-site`` allowlist of the ``VllmConfig`` being built.
+
+    Models are built under ``set_current_vllm_config``; outside a build (unit
+    tests) there is no config and every site is allowed.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    return vllm_config.interp_sites if vllm_config is not None else None
+
+
+def _filter_hook_widths_to_interp_sites(
+    module: nn.Module,
+    hook_widths: dict[SteeringHookPoint, int],
+) -> dict[SteeringHookPoint, int]:
+    """Drop the hooks ``--interp-site`` does not allow on ``module``'s layer."""
+    sites = _current_interp_sites()
+    if sites is None:
+        return hook_widths
+    if not hasattr(module, "layer_idx"):
+        raise AttributeError(
+            f"{type(module).__name__}.layer_idx must be set before registering "
+            "steering buffers when interp_sites is configured"
+        )
+    allowed = sites.hooks_at(module.layer_idx)
+    return {hp: w for hp, w in hook_widths.items() if hp.value in allowed}
+
+
 def register_steering_buffers(
     module: nn.Module,
     hidden_size: int,
@@ -287,9 +317,16 @@ def register_steering_buffers(
     layers — PP-local — that register steering buffers, with no model
     file changes.  This must run before the steering early-return so
     patch buffers are attached even when ``max_steering_configs == 0``.
+
+    With ``--interp-site`` configured (``vllm_config.interp_sites``), only the
+    hooks it allows on this layer get buffers of any family; a layer with no
+    allowed hook gets none, so its hooks compile to the stock forward.
     """
     if hook_widths is None:
         hook_widths = {hp: hidden_size for hp in STANDARD_STEERING_HOOKS}
+    hook_widths = _filter_hook_widths_to_interp_sites(module, hook_widths)
+    if not hook_widths:
+        return
     # Lazy import: ``patch`` imports hook-point constants from this module,
     # so a module-level import here would be circular.
     from vllm.model_executor.layers.patch import maybe_register_patch_buffers

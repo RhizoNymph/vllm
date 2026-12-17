@@ -316,7 +316,27 @@ class InputProcessor:
         """
         if not self.steering_config:
             return None
-        return resolve_steering_site_geometry(self.model_config)
+        return resolve_steering_site_geometry(
+            self.model_config, self.vllm_config.interp_sites
+        )
+
+    def _validate_patch_sites(self, params: SamplingParams | PoolingParams) -> None:
+        """Reject patch entries at sites ``--interp-site`` does not allow.
+
+        Such a site has no patch buffers on the workers, which skip it
+        silently; fail the request here (HTTP 400) instead.
+        """
+        sites = self.vllm_config.interp_sites
+        if sites is None or not isinstance(params, SamplingParams):
+            return
+        for i, entry in enumerate(params.patch or ()):
+            layer, hook = entry["layer"], entry["hook"]
+            if not sites.allows(layer, hook):
+                raise SteeringSiteValidationError(
+                    f"patch[{i}]: site {layer}:{hook} is not enabled on this "
+                    f"server (--interp-site allows {sites.shorthands()})",
+                    parameter="patch",
+                )
 
     def _validate_steering(self, params: SamplingParams | PoolingParams) -> None:
         if not isinstance(params, SamplingParams):
@@ -524,6 +544,7 @@ class InputProcessor:
         watermarking = self._validate_params(params, supported_tasks)
         self._validate_lora(lora_request)
         self._validate_steering(params)
+        self._validate_patch_sites(params)
 
         parallel_config = self.vllm_config.parallel_config
         dp_size = parallel_config.data_parallel_size

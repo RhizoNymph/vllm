@@ -106,7 +106,10 @@ async def init_app_state(
         steering_model_config = getattr(vllm_config, "model_config", None)
         steering_registry = SteeringModuleRegistry(
             site_geometry=(
-                resolve_steering_site_geometry(steering_model_config)
+                resolve_steering_site_geometry(
+                    steering_model_config,
+                    getattr(vllm_config, "interp_sites", None),
+                )
                 if steering_model_config is not None
                 else None
             ),
