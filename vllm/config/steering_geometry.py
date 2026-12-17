@@ -27,6 +27,7 @@ named-module registry — validates against it. Failures raise
 from __future__ import annotations
 
 from collections.abc import Mapping
+import dataclasses
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
@@ -36,6 +37,7 @@ import numpy as np
 from vllm.exceptions import SteeringSiteValidationError
 
 if TYPE_CHECKING:
+    from vllm.config.interp_sites import InterpSites
     from vllm.config.steering_types import SteeringClamps
     from vllm.v1.capture.types import HookSchema
 
@@ -65,11 +67,15 @@ class SteeringSiteGeometry:
             model steers. A hook absent here is not steerable on the model.
         num_hidden_layers: Decoder layer count; valid layer indices are
             ``[0, num_hidden_layers)``.
+        sites: The ``--interp-site`` allowlist; ``None`` allows every
+            ``(layer, hook)``. A site outside it has no buffers on the
+            workers, which would skip it silently, so it is rejected here.
 
     """
 
     hook_widths: Mapping[str, int]
     num_hidden_layers: int
+    sites: InterpSites | None = None
 
     def __post_init__(self) -> None:
         widths = dict(self.hook_widths)
@@ -163,6 +169,13 @@ class SteeringSiteGeometry:
                 f"(valid: 0..{self.num_hidden_layers - 1})",
                 parameter=field_name,
             )
+        if self.sites is not None and not self.sites.allows(layer, hook):
+            raise SteeringSiteValidationError(
+                f"{field_name}[{hook!r}][{layer_key}]: site {layer}:{hook} is "
+                "not enabled on this server (--interp-site allows "
+                f"{self.sites.shorthands()})",
+                parameter=field_name,
+            )
         return layer
 
     # ------------------------------------------------------------------
@@ -213,7 +226,9 @@ class SteeringSiteGeometry:
                 )
 
 
-def resolve_steering_site_geometry(model_config: Any) -> SteeringSiteGeometry:
+def resolve_steering_site_geometry(
+    model_config: Any, interp_sites: InterpSites | None = None
+) -> SteeringSiteGeometry:
     """Resolve the steering sites of the model *model_config* describes.
 
     Per-hook widths come from the capture hook schema
@@ -231,6 +246,9 @@ def resolve_steering_site_geometry(model_config: Any) -> SteeringSiteGeometry:
         getattr(model_config, "hf_config", None),
         getattr(model_config, "hf_text_config", None),
     )
-    return SteeringSiteGeometry.from_hook_schema(
+    geometry = SteeringSiteGeometry.from_hook_schema(
         schema, num_hidden_layers=num_layer_keys(model_config)
     )
+    if interp_sites is None:
+        return geometry
+    return dataclasses.replace(geometry, sites=interp_sites)

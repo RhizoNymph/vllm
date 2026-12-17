@@ -24,7 +24,8 @@ Overview:
       Per-(layer, hook) residual-stream hook points folded into
       apply_layer_steering / apply_block_steering. Persistent buffers + opaque
       ops (mutates_args=[]) so a FULL cudagraph replay reads each step's values.
-      Buffers attach at model build via register_steering_buffers (natively
+      Buffers attach at model build via register_steering_buffers, limited to
+      the --interp-site allowlist when one is set (natively
       implemented decoders use vllm/models/common/interventions.py:
       register_layer_steering_buffers, plus interventions_configured to turn
       off fusions that hide or split a hook site only when an intervention is
@@ -139,6 +140,20 @@ Features Index:
       - vllm/entrypoints/openai/steering/registry.py (SteeringModuleRegistry.register)
     depends_on: [activation_steering, activation_capture]
     doc: docs/features/steering_site_validation.md
+  interp_site_allowlist:
+    description: >
+      --interp-site LAYER:HOOK allowlist shared by every intervention family.
+      Steering/patch/clamp buffers register and capture ops are emitted only
+      at allowed (layer, hook) sites, so unused sites compile to the stock
+      forward and cost no KV-cache memory; requests, probe sites, graph-safe
+      keys and SAE sites outside it are rejected. Unset = every site.
+    entry_points:
+      - vllm/config/interp_sites.py (InterpSites, parse_interp_sites)
+      - "--interp-site / LLM(interp_sites=...)"
+      - vllm/model_executor/layers/steering.py (register_steering_buffers)
+      - vllm/model_executor/layers/activation_capture.py (capture_site_allowed)
+    depends_on: [activation_steering, activation_capture, activation_patching, steering_site_validation]
+    doc: docs/features/interp_sites.md
   activation_patching:
     description: >
       Overwrite/interpolate residual activations at (layer, hook, position)

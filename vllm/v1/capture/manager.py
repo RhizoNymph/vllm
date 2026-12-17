@@ -45,6 +45,7 @@ from typing import Any, cast
 
 import torch
 
+from vllm.config.interp_sites import InterpSites
 from vllm.config.loop_layers import expand_layer_list, get_loop_layer_space
 from vllm.v1.capture.activation_store import (
     activation_key,
@@ -311,6 +312,7 @@ class CaptureManager:
         extra_global_specs: tuple[CaptureSpec | None, ...] = (),
         slim: bool = False,
         graphsafe_keys: Sequence[tuple[int, str]] | None = None,
+        interp_sites: InterpSites | None = None,
     ) -> None:
         """See class docstring. Two additions for sync consumers:
 
@@ -362,6 +364,9 @@ class CaptureManager:
                 for key in expand_layer_list([layer], space)
             ]
         self._consumer_specs = consumer_specs
+        # ``--interp-site`` allowlist: the capture op is emitted only at these
+        # keys, so a spec naming any other key could never be served.
+        self._interp_sites = interp_sites
         # ``num_hidden_layers`` is the GLOBAL layer count (across all
         # pipeline stages); client/global specs reference global layer
         # indices and are validated against it.
@@ -670,6 +675,17 @@ class CaptureManager:
 
     # ---------------------------------------------------------- registration
 
+    @property
+    def interp_site_keys(self) -> frozenset[tuple[int, str]] | None:
+        """The ``--interp-site`` keys, or ``None`` when every key is allowed."""
+        sites = self._interp_sites
+        return sites.keys if sites is not None else None
+
+    def site_allowed(self, layer_idx: int, hook_name: str) -> bool:
+        """Whether ``--interp-site`` lets the capture op fire at this key."""
+        sites = self._interp_sites
+        return sites is None or sites.allows(layer_idx, hook_name)
+
     def register_request(
         self,
         req_id: str,
@@ -731,6 +747,13 @@ class CaptureManager:
                             f"{consumer_idx} hook {hook_name!r} layer "
                             f"{layer_idx} is out of range "
                             f"[0, {self._num_hidden_layers})"
+                        )
+                        raise ValueError(msg)
+                    if not self.site_allowed(layer_idx, hook_name):
+                        msg = (
+                            f"capture request {req_id!r} consumer "
+                            f"{consumer_idx} hook {hook_name!r} layer "
+                            f"{layer_idx} is outside --interp-site"
                         )
                         raise ValueError(msg)
 

@@ -63,6 +63,7 @@ from vllm.config import VllmConfig
 from vllm.model_executor.layers.activation_capture import (
     capture_hook_id,
     capture_hook_name,
+    capture_site_allowed,
     get_active_capture_manager,
     maybe_capture_residual,
 )
@@ -332,7 +333,9 @@ def intervene_hc_residual(
     else:
         raise ValueError(f"{hook_point.value} is not a Qwen4Exp residual hook")
     identity_view = block_output is None and not reduce_mean
-    if get_active_capture_manager() is not None:
+    if get_active_capture_manager() is not None and capture_site_allowed(
+        layer.layer_idx, hook_point.value
+    ):
         if identity_view:
             maybe_capture_residual(streams, layer.layer_idx, hook_point.value)
         else:
