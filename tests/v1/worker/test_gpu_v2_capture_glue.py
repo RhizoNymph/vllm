@@ -456,9 +456,26 @@ def test_warmup_kernels_flags_execute_model_as_warmup(monkeypatch):
         staticmethod(lambda *a, **k: object()),
     )
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda *a, **k: None)
+    # KV block sizing and pooling-params validation need a real model config;
+    # neither bears on the warmup flag, so size zero blocks and skip verify.
+    monkeypatch.setattr(
+        warmup_mod, "_warmup_block_counter", lambda _mr: lambda _n, _g: 0
+    )
+    monkeypatch.setattr(warmup_mod, "_cap_num_warmup_reqs", lambda _mr, n, _l: n)
+    monkeypatch.setattr(
+        warmup_mod,
+        "PoolingParams",
+        lambda **_k: SimpleNamespace(verify=lambda _mc: None),
+    )
 
     model_runner = SimpleNamespace(
-        num_speculative_steps=0,
+        vllm_config=SimpleNamespace(
+            is_mm_encoder_only=False, num_scheduled_spec_tokens=0
+        ),
+        model_config=SimpleNamespace(get_pooling_task=lambda _tasks: "embed"),
+        get_supported_tasks=lambda: ("embed",),
+        speculative_config=None,
+        speculator=None,
         decode_query_len=1,
         kv_cache_config=SimpleNamespace(
             kv_cache_groups=[
@@ -474,6 +491,8 @@ def test_warmup_kernels_flags_execute_model_as_warmup(monkeypatch):
         is_encoder_decoder=False,
         kv_block_zeroer=None,
         _in_kernel_warmup=False,
+        adaptive_verification=None,
+        rejection_sampler=None,
     )
 
     # Record the flag value seen during each real forward.

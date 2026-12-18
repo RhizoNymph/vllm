@@ -10,6 +10,7 @@ from vllm.config.sae_steering_types import SAEClampEntry, SAEClampSpec
 from vllm.config.steering import SteeringConfig
 from vllm.config.steering_geometry import SteeringSiteGeometry
 from vllm.config.steering_types import maybe_pack_inline_steering_for_request
+from vllm.exceptions import VLLMValidationError
 from vllm.pooling_params import PoolingParams
 from vllm.sampling_params import SamplingParams
 
@@ -42,37 +43,37 @@ def _sample_sae_clamp_spec() -> SAEClampSpec:
 
 
 class TestSteeringRejectedWhenDisabled:
-    """Per-request steering must raise ValueError when steering_config is
+    """Per-request steering must raise VLLMValidationError when steering_config is
     None."""
 
     def test_steering_vectors(self):
         proc = _make_processor(steering_config=None)
         params = SamplingParams(steering_vectors=_SAMPLE_SPEC)
-        with pytest.raises(ValueError, match="steering is not enabled"):
+        with pytest.raises(VLLMValidationError, match="steering is not enabled"):
             proc._validate_steering(params)
 
     def test_prefill_steering_vectors(self):
         proc = _make_processor(steering_config=None)
         params = SamplingParams(prefill_steering_vectors=_SAMPLE_SPEC)
-        with pytest.raises(ValueError, match="steering is not enabled"):
+        with pytest.raises(VLLMValidationError, match="steering is not enabled"):
             proc._validate_steering(params)
 
     def test_decode_steering_vectors(self):
         proc = _make_processor(steering_config=None)
         params = SamplingParams(decode_steering_vectors=_SAMPLE_SPEC)
-        with pytest.raises(ValueError, match="steering is not enabled"):
+        with pytest.raises(VLLMValidationError, match="steering is not enabled"):
             proc._validate_steering(params)
 
     def test_sae_clamp_specs(self):
         proc = _make_processor(steering_config=None)
         params = SamplingParams(sae_clamp_specs=(_sample_sae_clamp_spec(),))
-        with pytest.raises(ValueError, match="steering is not enabled"):
+        with pytest.raises(VLLMValidationError, match="steering is not enabled"):
             proc._validate_steering(params)
 
     def test_steering_module_ref(self):
         proc = _make_processor(steering_config=None)
         params = SamplingParams(steering_module_ref=("mod", 1.0))
-        with pytest.raises(ValueError, match="steering is not enabled"):
+        with pytest.raises(VLLMValidationError, match="steering is not enabled"):
             proc._validate_steering(params)
 
     def test_packed_inline_steering(self):
@@ -81,7 +82,7 @@ class TestSteeringRejectedWhenDisabled:
         maybe_pack_inline_steering_for_request(params, "float32")
         assert params.steering_vectors is None
         assert params._effective_prefill_steering_packed is not None
-        with pytest.raises(ValueError, match="steering is not enabled"):
+        with pytest.raises(VLLMValidationError, match="steering is not enabled"):
             proc._validate_steering(params)
 
 
