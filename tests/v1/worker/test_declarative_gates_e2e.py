@@ -44,6 +44,7 @@ Skipped unless run manually against such a model:
 from __future__ import annotations
 
 from tests.v1.worker.steering_e2e_utils import (  # isort: skip
+    IS_LOCAL,
     MAX_TOKENS,
     NOISE_FLOOR,
     PROMPT,
@@ -189,6 +190,18 @@ async def _run_all() -> dict:
 
 @requires_cuda
 @requires_model_path
+@pytest.mark.skipif(
+    not IS_LOCAL,
+    # The always/probe-ON checks assert that the tagged request *diverges*.
+    # Without a local model the engine falls back to ``load_format="dummy"``,
+    # whose random weights decode one token repeatedly regardless of the
+    # residual, so steering cannot move the argmax and those assertions are
+    # unsatisfiable. Point DYNSTEER_E2E_MODEL at a real checkpoint.
+    reason=(
+        "needs real weights: divergence cannot be observed under "
+        "load_format=dummy — set DYNSTEER_E2E_MODEL to a real model"
+    ),
+)
 def test_declarative_gates_steer_target_only_and_clean_up():
     results = asyncio.run(_run_all())
 

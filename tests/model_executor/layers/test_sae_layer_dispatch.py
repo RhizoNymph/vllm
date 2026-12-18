@@ -39,6 +39,7 @@ from vllm.model_executor.layers.sae_steering import (
     register_sae_index_buffer,
 )
 from vllm.model_executor.layers.steering import (
+    STANDARD_STEERING_HOOKS,
     SteeringHookPoint,
     apply_layer_steering,
     register_steering_buffers,
@@ -230,7 +231,7 @@ class TestApplyLayerSaeDeltaDispatch:
                 )
 
         layer = Layer()
-        for hook in SteeringHookPoint:
+        for hook in STANDARD_STEERING_HOOKS:
             getattr(layer, f"steering_table_{hook.value}_any_active").zero_()
         compiled = torch.compile(layer, backend="eager")
 

@@ -673,7 +673,12 @@ def test_finish_requests_frees_slots_in_sorted_order():
 
     removed: list[str] = []
     fake_runner = SimpleNamespace(
-        _remove_request=removed.append, pooling_runner=None, speculator=None
+        _remove_request=removed.append,
+        pooling_runner=None,
+        speculator=None,
+        _capture_feature_enabled=False,
+        _steering_manager=None,
+        _patchable_layers=None,
     )
     scheduler_output = SimpleNamespace(
         finished_req_ids={"req-b", "req-c", "req-a"},
