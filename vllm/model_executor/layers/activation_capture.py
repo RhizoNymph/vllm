@@ -88,6 +88,8 @@ def capture_hook_name(hook_id: int) -> str:
 # constant-folded out of compiled graphs.
 
 _ACTIVE_CAPTURE_MANAGER: CaptureManager | None = None
+# ``--interp-site`` keys of the active manager; ``None`` allows every key.
+_CAPTURE_SITE_KEYS: frozenset[tuple[int, str]] | None = None
 
 
 def set_active_capture_manager(mgr: CaptureManager | None) -> None:
@@ -97,8 +99,20 @@ def set_active_capture_manager(mgr: CaptureManager | None) -> None:
     path. Subsequent calls to :func:`maybe_capture_residual` become
     no-ops that ``torch.compile`` constant-folds away.
     """
-    global _ACTIVE_CAPTURE_MANAGER
+    global _ACTIVE_CAPTURE_MANAGER, _CAPTURE_SITE_KEYS
+    # Any object with ``on_hook`` can be installed; one without an allowlist
+    # captures at every site. Read it before assigning so a failure can't
+    # leave the manager installed without its keys.
+    keys = getattr(mgr, "interp_site_keys", None)
     _ACTIVE_CAPTURE_MANAGER = mgr
+    _CAPTURE_SITE_KEYS = keys
+
+
+def capture_site_allowed(layer_idx: int, hook_name: str) -> bool:
+    # A frozenset membership test on a module global (not a method call on
+    # the manager) so ``torch.compile`` folds it to a constant per hook site.
+    keys = _CAPTURE_SITE_KEYS
+    return keys is None or (layer_idx, hook_name) in keys
 
 
 def get_active_capture_manager() -> CaptureManager | None:
@@ -123,13 +137,14 @@ def maybe_capture_residual(
     pristine residual stream.
 
     When no manager is installed (cold path / server started without
-    any ``--capture-consumers``) this is a pure Python ``None``-check
-    plus a dict lookup and returns early. Under ``torch.compile`` the
+    any ``--capture-consumers``), or ``--interp-site`` excludes this
+    ``(layer, hook)``, this is a pure Python check and returns early. Under ``torch.compile`` the
     early return constant-folds away and the compiled graph contains
     no ``capture_residual`` ops at all — spec invariant 3.
     """
-    mgr = _ACTIVE_CAPTURE_MANAGER
-    if mgr is None:
+    if _ACTIVE_CAPTURE_MANAGER is None or not capture_site_allowed(
+        layer_idx, hook_name
+    ):
         return
     hook_id = _HOOK_NAME_TO_ID[hook_name]
     torch.ops.vllm.capture_residual(hidden_states, layer_idx, hook_id)
@@ -156,8 +171,9 @@ def maybe_capture_residual_add(
     ``apply_layer_steering`` capture. The sum is formed inside the op, a real
     kernel recorded into each graph at warmup.
     """
-    mgr = _ACTIVE_CAPTURE_MANAGER
-    if mgr is None:
+    if _ACTIVE_CAPTURE_MANAGER is None or not capture_site_allowed(
+        layer_idx, hook_name
+    ):
         return
     hook_id = _HOOK_NAME_TO_ID[hook_name]
     torch.ops.vllm.capture_residual_add(a, b, layer_idx, hook_id)

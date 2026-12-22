@@ -44,7 +44,11 @@ from vllm.model_executor.layers.patch import (
     PATCH_INDEX_ATTR,
     PATCH_TABLE_ATTR,
 )
-from vllm.model_executor.layers.steering import HOOK_POINT_TABLE_ATTR, SteeringHookPoint
+from vllm.model_executor.layers.steering import (
+    HOOK_POINT_TABLE_ATTR,
+    STANDARD_STEERING_HOOKS,
+    SteeringHookPoint,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -220,8 +224,14 @@ class PatchModelRunnerMixin:
             return
 
         # Patch-table geometry (also feeds the source-store auto-sizing below).
+        # Any registered table carries the slot count; ``--interp-site`` can
+        # leave a layer without a ``post_block`` table.
         sample = next(iter(patchable.values()))
-        a_table = getattr(sample, PATCH_TABLE_ATTR[SteeringHookPoint.POST_BLOCK])
+        a_table = next(
+            getattr(sample, a)
+            for a in PATCH_TABLE_ATTR.values()
+            if hasattr(sample, a)
+        )
         self._patch_max_slots = int(a_table.shape[0])
         table_device = a_table.device
         table_dtype = a_table.dtype
@@ -313,10 +323,12 @@ class PatchModelRunnerMixin:
         """Hook width for ``zeros`` / inline sources (every injectable hook is
         hidden_size-wide). Read from a patch table so it matches
         the buffers exactly, falling back to the model config."""
+        # Single-stream hooks only: mHC stream tables are hc * hidden wide.
         for mod in self._patchable_layers.values():
-            table = getattr(mod, PATCH_TABLE_ATTR[SteeringHookPoint.POST_BLOCK], None)
-            if table is not None:
-                return int(table.shape[1])
+            for hook in STANDARD_STEERING_HOOKS:
+                table = getattr(mod, PATCH_TABLE_ATTR[hook], None)
+                if table is not None:
+                    return int(table.shape[1])
         return int(self.vllm_config.model_config.get_hidden_size())
 
     def _patch_finish_requests(self, req_ids: set[str] | list[str]) -> None:

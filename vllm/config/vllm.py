@@ -54,6 +54,7 @@ from .model import ModelConfig
 from .observability import ObservabilityConfig
 from .offload import OffloadConfig
 from .parallel import ParallelConfig
+from .interp_sites import InterpSites
 from .patch import PatchConfig
 from .profiler import ProfilerConfig
 from .reasoning import ReasoningConfig
@@ -526,6 +527,9 @@ class VllmConfig:
     """Per-request activation steering configuration."""
     patch_config: PatchConfig | None = None
     """Activation-patching configuration. ``None`` disables patching."""
+    interp_sites: InterpSites | None = None
+    """The ``(layer, hook)`` sites where steering, patching, clamping and
+    capture may attach (``--interp-site``). ``None`` allows every site."""
     speculative_config: SpeculativeConfig | None = None
     """Speculative decoding configuration."""
     num_hash_lookahead_tokens: int = Field(default=0, init=False)
@@ -659,6 +663,12 @@ class VllmConfig:
             "patch": (
                 self.patch_config.compute_hash()
                 if self.patch_config is not None
+                else None
+            ),
+            # Decides which layers get intervention buffers and capture ops.
+            "interp_sites": (
+                self.interp_sites.compute_hash()
+                if self.interp_sites is not None
                 else None
             ),
         }
@@ -1492,9 +1502,80 @@ class VllmConfig:
         params: dict = {}
         if sc.declarative_probe_sites:
             params["probe_sites"] = list(sc.declarative_probe_sites)
+        elif self.interp_sites is not None:
+            # The consumer's own default (0:post_block) may be outside the
+            # allowlist; capture the first allowed post_block site instead (or
+            # the first allowed site of any hook).
+            keys = sorted(self.interp_sites.keys)
+            post_block = [k for k in keys if k[1] == "post_block"]
+            layer, hook = (post_block or keys)[0]
+            params["probe_sites"] = [f"{layer}:{hook}"]
+            logger.info(
+                "declarative steering: default probe site set to an allowed "
+                "interp site (site=%d:%s)",
+                layer,
+                hook,
+            )
         consumers.append(
             CaptureConsumerSpec(name="_declarative_steering", params=params)
         )
+
+    def _validate_interp_sites(self) -> None:
+        """Reject startup sites that ``--interp-site`` does not allow.
+
+        Declarative probe sites and graph-safe capture keys are captured on
+        every request, and SAE modules need the steering index of their
+        layer; a site outside the allowlist has no capture op or buffers, so
+        it would silently do nothing. Fail at startup instead.
+        """
+        sites = self.interp_sites
+        if sites is None:
+            return
+        from vllm.config.interp_sites import InterpSitesError
+
+        sc = self.steering_config
+        if sc is not None and sc.declarative_probe_sites:
+            from vllm.v1.capture.declarative import _parse_site
+
+            probe_keys = [
+                _parse_site(s.strip())
+                for entry in sc.declarative_probe_sites
+                for s in str(entry).split(",")
+                if s.strip()
+            ]
+            missing = sites.missing(probe_keys)
+            if missing:
+                raise InterpSitesError(
+                    f"--declarative-probe-sites {missing} are outside "
+                    "--interp-site; add them to the allowlist"
+                )
+        if sc is not None:
+            # SAE modules read the layer's steering index, which exists only
+            # where the allowlist registers steering buffers.
+            sae_keys = [
+                (int(layer), str(hook))
+                for topo in sc.sae_module_topology
+                for layer, hook in topo.layers
+            ]
+            for entry in sc.sae_spare_slot_sites:
+                layer_text, _, hook = entry.partition(":")
+                # Malformed entries are reported by the runner's own parser.
+                if layer_text.strip().isdigit():
+                    sae_keys.append((int(layer_text), hook.strip()))
+            missing = sites.missing(sae_keys)
+            if missing:
+                raise InterpSitesError(
+                    f"SAE module sites {missing} are outside --interp-site; "
+                    "add them to the allowlist"
+                )
+        cc = self.capture_consumers_config
+        if cc is not None and cc.graphsafe_keys:
+            missing = sites.missing((int(k[0]), str(k[1])) for k in cc.graphsafe_keys)
+            if missing:
+                raise InterpSitesError(
+                    f"graph-safe capture keys {missing} are outside "
+                    "--interp-site; add them to the allowlist"
+                )
 
     def _maybe_imply_patch_source_consumer(self) -> None:
         """Register the ``patch_source`` capture consumer when patching is on.
@@ -2389,6 +2470,7 @@ class VllmConfig:
         # through the ``patch_source`` consumer, so ``--enable-patching``
         # implies that consumer. Run before capture-dependent finalization.
         self._maybe_imply_patch_source_consumer()
+        self._validate_interp_sites()
 
         maybe_add_capture_split_op(
             self.compilation_config,

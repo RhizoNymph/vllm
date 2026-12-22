@@ -208,6 +208,7 @@ class CaptureRunnerMixin:
                     max_num_tokens=self.max_num_tokens,
                     hook_schema=self._capture_hook_schema,
                     slim=True,
+                    interp_sites=self.vllm_config.interp_sites,
                 )
                 self._sync_capture_buffers = slim_mgr
                 set_active_capture_manager(slim_mgr)
@@ -258,6 +259,7 @@ class CaptureRunnerMixin:
                 spill_max_bytes=getattr(cc_config, "spill_max_bytes", 4 << 30),
                 graphsafe_keys=getattr(cc_config, "graphsafe_keys", None),
                 hook_schema=self._capture_hook_schema,
+                interp_sites=self.vllm_config.interp_sites,
             )
             self._capture_validators = validators
             self._capture_name_to_index = dict(name_to_index)
