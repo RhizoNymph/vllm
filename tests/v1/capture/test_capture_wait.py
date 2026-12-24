@@ -122,7 +122,7 @@ class TestSchedulerBatchLevelDelivery:
 
 
 def _processor() -> OutputProcessor:
-    return OutputProcessor(tokenizer=None, log_stats=False)
+    return OutputProcessor(tokenizer=None, collect_stats=False)
 
 
 class TestOutputProcessorLateRouting:
