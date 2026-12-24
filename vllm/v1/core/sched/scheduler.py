@@ -964,6 +964,7 @@ class Scheduler(SchedulerInterface):
             prefill_hash=request.prefill_steering_config_hash,
             decode_hash=request.decode_steering_config_hash,
         )
+
     def _get_local_prefix_cache_hit(
         self, request: Request, max_cache_hit_length: int | None = None
     ) -> tuple[KVCacheBlocks, int, int, bool]:
@@ -2619,21 +2620,27 @@ class Scheduler(SchedulerInterface):
         # Swap sampling_params *before* recomputing block hashes so that
         # steering-config hashes embedded in block keys reflect the new
         # steering configuration, not the stale cached values.
+        intervention_keyed = session.has_intervention_block_hash_keys()
         session.sampling_params = update.sampling_params
         session.invalidate_steering_hashes()
         # Update prompt length before recomputing block hashes so newly
         # appended prompt tokens are still classified as prompt-phase
         # tokens by steering-aware cache-key generation.
         session.num_prompt_tokens = len(session.prompt_token_ids)
-        # Streaming continuation changes both the steering config and the
-        # prompt/decode boundary, so the entire APC hash chain must be rebuilt.
         session.block_hash_prefill_steering_config_hash = (
             session.prefill_steering_config_hash
         )
         session.block_hash_decode_steering_config_hash = (
             session.decode_steering_config_hash
         )
-        session.block_hashes.clear()
+        if intervention_keyed or session.has_intervention_block_hash_keys():
+            # Steering and patch keys follow the sampling params and the
+            # prompt/decode boundary, and a continuation moves both, so the
+            # entire APC hash chain must be rebuilt.
+            session.block_hashes.clear()
+        # Otherwise the kept hashes stay as upstream leaves them: with
+        # lookahead hashing they can be keyed by the discarded sampled token,
+        # and resident KV is only re-keyed when it is recomputed.
         session.update_block_hashes()
         session.prefix_cache_hit_limit = session.get_prefix_cache_hit_limit()
         session.max_tokens = update.max_tokens

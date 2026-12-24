@@ -375,6 +375,16 @@ class Request:
         """
         self.block_hash_decode_steering_config_hash = decode_hash
 
+    def has_intervention_block_hash_keys(self) -> bool:
+        """Whether steering or patching adds extra keys to this request's
+        block hashes (see ``generate_block_hash_extra_keys``)."""
+        sp = self.sampling_params
+        return bool(
+            self.block_hash_prefill_steering_config_hash
+            or self.block_hash_decode_steering_config_hash
+            or (sp is not None and sp.patch_kv_taint is not None)
+        )
+
     def truncate_block_hashes(
         self, hash_block_size: int, num_hash_lookahead_tokens: int
     ) -> None:

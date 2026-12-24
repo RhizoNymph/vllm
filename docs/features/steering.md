@@ -1204,7 +1204,9 @@ Steering interacts with automatic prefix caching as follows:
 - Decode-only steering must not fork prompt KV cache entries
 - Global base/prefill changes require cache invalidation
 - Streaming continuation must rebuild any block-hash chain whose
-  prompt/decode phase boundaries changed
+  prompt/decode phase boundaries changed. Only a session that carries
+  steering or patch keys has such a chain; any other session keeps the
+  hashes of its resident blocks, as upstream does
 
 If you use steering with APC, those semantics are required for correctness,
 not just performance. See also [Automatic Prefix Caching](automatic_prefix_caching.md).
