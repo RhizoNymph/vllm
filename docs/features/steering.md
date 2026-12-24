@@ -91,8 +91,11 @@ This covers, among the registry's Transformers-backed entries:
 - Moved to the backend by upstream in the 12-23 sync: `AXK1`, `param2moe`
   (both `TransformersMoEForCausalLM`) and `exaone`
   (`TransformersForCausalLM`). Their native files, which carried hand-placed
-  hooks, are gone; the generic installer now covers them, but none of the
-  three has been run with interventions since the move
+  hooks, are gone; the generic installer now covers them. The backend needs
+  `transformers>=5.23.0` for `AXK1` and `>=5.25.0` for `param2moe` and refuses
+  to load them on older versions. Since the move only `AXK1` has been run
+  with steering enabled (dummy weights, steerable-layer discovery, on
+  `transformers` 5.25.1); `exaone` and `param2moe` have not
 
 `dbrx` was removed upstream in the same sync, and its hooks with it.
 
@@ -208,7 +211,11 @@ hooked per implementation, so coverage can differ by platform:
   `forward_intervened` instead; stock and intervened layers can mix in one
   model, so `--interp-site` keeps the fused path on the other layers.
   `single_forward` / `double_forward` drafting is rejected when an
-  intervention is configured.
+  intervention is configured. Upstream's router kernel (`_router_top1`)
+  asks for 152 KiB of shared memory per block, more than an RTX 3090 (SM86,
+  99 KiB) has, so since the sync the model does not start on that GPU with or
+  without interventions, and `forward_intervened` has only been run against
+  stubbed sublayers.
 - `gemma4` — upstream fuses the post-attention residual add into the pre-MLP
   norm. A layer whose `post_attn` site is live does the add itself and calls
   the plain norm; other layers keep the fused call. The fast-prefill KV-only
