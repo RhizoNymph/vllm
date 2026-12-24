@@ -117,8 +117,9 @@ hooked per implementation, so coverage can differ by platform:
   On NVIDIA and ROCm, configuring steering, patching, or capture turns off the
   decoder's deferred MLP all-reduce (TP>1) and, on NVIDIA, the norm→`gate_up_proj`
   input-quant fusion, so `mlp_in`/`mlp_out`/`post_block` see complete,
-  full-precision activations. Servers with none of them configured keep the
-  fused path.
+  full-precision activations. On XPU it turns off residual sequence
+  parallelism, which would hand every hook a token shard. Servers with none of
+  them configured keep the fused path.
 - `qwen4_exp` — serves `Qwen4ExpForCausalLM` and
   `Qwen4ExpForConditionalGeneration` (Qwen3.8-Flash-Next). The NVIDIA and ROCm
   implementations are both hooked. Their decoder forwards are near copies and
@@ -126,9 +127,14 @@ hooked per implementation, so coverage can differ by platform:
   The hook set is the five standard hooks on a stream-mean view plus three
   multi-stream hooks; see
   [Hyper-Connection Steering (Qwen4Exp)](#hyper-connection-steering-qwen4exp).
-  No fusion is given up: the fused HC combine+norm, the sm_90+ down+SiLU and
-  up+gate-mix kernels, and the ROCm two-stage combine+mix all still return the
-  materialized streams the hooks act on. HC sequence parallelism
+  The fused HC combine+norm, the sm_90+ down+SiLU and up+gate-mix kernels, and
+  the ROCm two-stage combine+mix all still return the materialized streams the
+  hooks act on. One fusion is given up: on NVIDIA, upstream defers the
+  shared-expert add into the HC combine kernel, so the MoE output is never a
+  tensor; backbone layers of an intervened server build the materialized MoE
+  block instead (the MTP drafter keeps the deferral). On ROCm, `--monokernel`
+  is rejected when an intervention is configured. The XPU and CPU
+  implementations are not hooked. HC sequence parallelism
   (`enable_hc_sp`, or sequence-parallel MoE at TP>1) is rejected at model
   build when steering, patching, or capture is configured, because it shards
   the streams over the token axis. The `Qwen4ExpMTP` drafter is not hooked,
@@ -138,7 +144,10 @@ hooked per implementation, so coverage can differ by platform:
   hooked. The ROCm implementation (`vllm/models/kimi_k3/amd/linear.py`) carries
   its own `KimiDecoderLayer` with a separate attention-residual forward path and
   is **not** hooked, so steering, capture, and patching are inert for this
-  architecture on ROCm.
+  architecture on ROCm; the same holds for the XPU implementation
+  (`vllm/models/kimi_k3/xpu/`). Known gap on NVIDIA: sequence parallelism is
+  not turned off under interventions, so with expert parallelism at TP>1 (and,
+  since the 12-23 sync, PP>1 with MegaMoE) the hooks see a token shard.
 - `step5` — `Step5ForCausalLM` and `Step5ForConditionalGeneration`, NVIDIA and
   ROCm. On NVIDIA, configuring an intervention turns off sequence parallelism
   (and with it the reduce-scattered `o_proj`), so the MegaMoE path dispatches
@@ -157,7 +166,10 @@ hooked per implementation, so coverage can differ by platform:
   `pre_attn` / `post_attn` vectors reach the block output scaled by the
   downstream gate. `decode_backend=latency_specialized` (NVIDIA) and
   `--monokernel` (ROCm) are rejected at startup when an intervention is
-  configured.
+  configured. On ROCm with online FP8 dense linears, an intervened layer
+  applies `pre_attn` on the FP8 attention branch and skips the quantizing
+  pre-FFN norm, whose FP8 rows are written before `mlp_in` could edit them;
+  the FP8 pooler then quantizes the hooked input itself.
 - `mistral_large4` — NVIDIA and ROCm; the deferred all-reduce is off when an
   intervention is configured, and the ROCm specialized/monokernel decode is
   rejected.
@@ -167,10 +179,11 @@ hooked per implementation, so coverage can differ by platform:
   `post_attn` / `mlp_in` / `mlp_out` plus `mhc_streams_*`, no `post_block`.
   Single-stream configurations (GLM `mhc=False`, HY `enable_ihc=False`) get
   the standard five hooks. NVIDIA and ROCm are hooked for V4.1, GLM-5.3 (one
-  shared forward) and HY V4; HY V4 Flash is NVIDIA-only. With an intervention
-  configured, sequence-parallel MoE / iHC sequence parallelism, the mHC side
-  stream and fused mHC all-reduce, decoder replay, and specialized/mono decode
-  are turned off (`auto` falls back; an explicit `latency_specialized` or
+  shared forward) and HY V4; HY V4 Flash is hooked on NVIDIA only (its ROCm
+  implementation, new upstream, is not). With an intervention configured,
+  sequence-parallel MoE / iHC sequence parallelism, HY's fused iHC boundaries,
+  the V4.1 ROCm `amd_kernels` routes, the mHC side stream and fused mHC
+  all-reduce, decoder replay, and specialized/mono decode are turned off (`auto` falls back; an explicit `latency_specialized` or
   `--monokernel` is rejected, as is V4.1 MegaMoE, which requires sequence
   parallelism). Capture picks the mHC schema from the top-level
   `hf_config.hc_mult`, so the GLM-5.3 VL wrapper and single-stream GLM / HY
@@ -178,17 +191,32 @@ hooked per implementation, so coverage can differ by platform:
 
 - `inkling2` — serves `Inkling2ForConditionalGeneration` (Inkling 2 Small) and
   `Inkling2LoopForConditionalGeneration` (Inkling 2 Mini, looped). NVIDIA only
-  (the package has no other implementation), all backends (native NVFP4 /
-  MXFP8 on SM90+, quant-method / GGUF / BF16 on SM8x), full five-hook set
+  (the ROCm implementation, new upstream, is not hooked), all backends (native
+  NVFP4 / MXFP8, which upstream now also runs on SM8x; quant-method / GGUF /
+  BF16 on SM8x when the checkpoint has no native quant config), full five-hook set
   with one site per layer *visit*. Block attention residuals replace the
   residual stream with the running block state; configuring steering,
   patching, or capture runs the unfused short convs and AttnRes mixes so
   each hook edits what the next sublayer reads. See
   [Looped Models](#looped-models-inkling-2-mini).
 
+- `zaya` — `vllm/models/zaya/nvidia/` (upstream moved it out of
+  `model_executor/models/` in the 12-23 sync). Upstream's forward joins each
+  branch inside the next norm kernel and stages or defers the MoE, so the
+  residual stream, the MoE input and the MoE output are never tensors. A layer
+  with an allowed site on an intervened server runs the unfused
+  `forward_intervened` instead; stock and intervened layers can mix in one
+  model, so `--interp-site` keeps the fused path on the other layers.
+  `single_forward` / `double_forward` drafting is rejected when an
+  intervention is configured.
+- `gemma4` — upstream fuses the post-attention residual add into the pre-MLP
+  norm. A layer whose `post_attn` site is live does the add itself and calls
+  the plain norm; other layers keep the fused call. The fast-prefill KV-only
+  split of the last self-decoder layer is off on an intervened server.
+
 Not hooked: `deepseek_v32` (`DeepseekV32ForCausalLM`, `GlmMoeDsaForCausalLM`)
-and `dots3_note`, whose decoder layers never carried hooks; `inkling` and
-`minimax_m3`.
+and `dots3_note`, whose decoder layers never carried hooks; `inkling`,
+`minimax_m3`, and `mistral5` and `clipstral` (both new upstream).
 
 End-to-end tested with real weights:
 

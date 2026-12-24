@@ -1288,6 +1288,11 @@ class MuseSparkDecoderLayer(nn.Module):
         # whose kernels take per-token FP8 rows.
         if fp8_dense.takes_fp8_input(self.self_attn.qkv_proj):
             xq, xs, stream = self._pre_attention_fp8(x)
+            if self.intervenable:
+                # Same site as the BF16 path below: the carried stream, after
+                # the pre-qkv norm has read it.
+                assert shard is None, "token sharding is off under interventions"
+                stream = apply_layer_steering(self, stream, SteeringHookPoint.PRE_ATTN)
             attn_out = self.self_attn.forward_fp8(positions, xq, xs, shard)
             return self.after_attention(stream, attn_out, shard)
         if isinstance(x, torch.Tensor):
@@ -1352,8 +1357,17 @@ class MuseSparkDecoderLayer(nn.Module):
         attn_out: torch.Tensor,
         shard: TokenShard | None = None,
     ) -> MuseSparkResidualStream:
-        """Attention boundary and FFN; the FFN boundary is returned unblended."""
-        if fp8_dense.takes_fp8_input(getattr(self.feed_forward, "pooler", None)):
+        """Attention boundary and FFN; the FFN boundary is returned unblended.
+
+        On the hooked path the blended stream is returned instead (see
+        `_hooked_ffn`).
+        """
+        # A hooked layer skips the quantizing pre-FFN norm: its FP8 rows are
+        # written before `mlp_in` can edit the FFN input, and this branch has
+        # no hook sites. The FP8 pooler then quantizes the hooked input itself.
+        if not self.intervenable and fp8_dense.takes_fp8_input(
+            getattr(self.feed_forward, "pooler", None)
+        ):
             boundary = MuseSparkResidualStream(
                 stream=stream,
                 branch=attn_out,
