@@ -337,6 +337,7 @@ def _run(impl: TritonMLASparseImpl, batch: Batch, split_q: bool) -> torch.Tensor
         req_id_per_token=batch.req_id_per_token,
         block_table=batch.block_table,
         cp_kv_cache_interleave_size=1,
+        kv_gathered=False,
     )
     if split_q:
         q = (batch.q[..., :KV_LORA_RANK], batch.q[..., KV_LORA_RANK:])

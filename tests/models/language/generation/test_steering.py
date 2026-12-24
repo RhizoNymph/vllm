@@ -92,9 +92,6 @@ _MINIMAX_OVERRIDES = {
 _AXK1_OVERRIDES = {
     **_SMALL_DECODER_OVERRIDES,
     "num_hidden_layers": 2,
-    "qk_nope_head_dim": 0,
-    "qk_rope_head_dim": 0,
-    "v_head_dim": 64,
     "first_k_dense_replace": 999,
     "moe_layer_freq": 1,
 }
