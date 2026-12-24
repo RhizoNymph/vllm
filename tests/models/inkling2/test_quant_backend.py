@@ -102,9 +102,15 @@ def test_native_checkpoint_keeps_upstream_backend_on_sm90_plus():
     assert quant == Inkling2LayerQuant(Inkling2Backend.NATIVE, native=_NATIVE_QC)
 
 
-def test_native_checkpoint_on_sm8x_fails_clearly():
-    with pytest.raises(Inkling2UnsupportedError, match="SM90 or newer"):
-        select_inkling2_backend(_NATIVE_QC, 1, sm8x=True)
+@pytest.mark.parametrize("tp_size", [1, 4])
+def test_native_checkpoint_keeps_upstream_backend_on_sm8x(tp_size):
+    # Upstream runs the NVFP4 / MXFP8 checkpoints on SM8x itself
+    # (`Inkling2QuantConfig.get_min_capability() == 80`), so the backend no
+    # longer refuses them there.
+    assert Inkling2QuantConfig.get_min_capability() == 80
+    quant = select_inkling2_backend(_NATIVE_QC, tp_size, sm8x=True)
+    assert quant == Inkling2LayerQuant(Inkling2Backend.NATIVE, native=_NATIVE_QC)
+    assert not quant.uses_quant_method and not quant.split_attention_linears
 
 
 def test_unquantized_is_native_on_sm90_plus_and_bf16_reference_on_sm8x():

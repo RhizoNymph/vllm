@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Wiring tests for steering/capture hooks on gpt_oss and dbrx.
+"""Wiring tests for steering/capture hooks on gpt_oss.
 
-Both models previously lacked the residual-stream taps. These tests bypass the
+The model previously lacked the residual-stream taps. These tests bypass the
 (distributed-init) ``__init__``, stub the decoder's submodules with
 deterministic callables, and drive the *real* ``forward`` to assert that
 ``pre_attn``/``post_attn``/``post_block`` fire at the right place with the right
@@ -16,7 +16,6 @@ import torch.nn as nn
 
 from vllm.model_executor.layers import activation_capture as cap_mod
 from vllm.model_executor.layers import steering as steering_mod
-from vllm.model_executor.models import dbrx as dbrx_mod
 from vllm.model_executor.models import gpt_oss as gpt_oss_mod
 
 T, H = 4, 8
@@ -82,27 +81,3 @@ def test_gpt_oss_steering_hooks(monkeypatch):
     # No tables registered -> tensors flow through unchanged.
     torch.testing.assert_close(out, mlp_out)
     torch.testing.assert_close(res, residual_after)
-
-
-def test_dbrx_steering_hooks(monkeypatch):
-    rec = _install_recorder(monkeypatch)
-    layer = _new(dbrx_mod.DbrxBlock)
-
-    x = torch.randn(T, H)
-    mlp_in = torch.randn(T, H)
-    residual_after = torch.randn(T, H)
-    ffn_out = torch.randn(T, H)
-
-    seen: dict = {}
-    layer.norm_attn_norm = lambda position_ids, hidden_states: (mlp_in, residual_after)
-    layer.ffn = _record_input(seen, "ffn_arg", ffn_out)
-
-    out = layer.forward(position_ids=torch.arange(T), hidden_states=x)
-
-    torch.testing.assert_close(seen["ffn_arg"], mlp_in)
-    assert rec["pre_attn"][1] == LAYER_IDX
-    torch.testing.assert_close(rec["pre_attn"][0], x)
-    torch.testing.assert_close(rec["post_attn"][0], residual_after)
-    torch.testing.assert_close(rec["post_block"][0], residual_after + ffn_out)
-    # DBRX adds the branch explicitly: block output == ffn_out + residual.
-    torch.testing.assert_close(out, ffn_out + residual_after)

@@ -16,7 +16,8 @@ from vllm.tokenizers.hf import HfTokenizer, ThreadSafeHFTokenizerMixin
 from vllm.utils.async_utils import make_async
 from vllm.utils.func_utils import supports_kw
 
-from .hf import HfRenderer
+from .base import HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+from .hf import BaseHfRenderer
 from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
@@ -62,17 +63,14 @@ def _reorder_tool_results(
     return normalized
 
 
-class Qwen4Renderer(HfRenderer):
-    """Render prompts with the checkpoint's native Qwen4 chat encoder.
+class Qwen4Renderer(BaseHfRenderer[HfTokenizer]):
+    """Render prompts with the checkpoint's native Qwen4 chat encoder."""
 
-    The tokenizer (`tokenization_qwen4.Qwen4Tokenizer`, loaded with
-    `trust_remote_code`) encodes messages to token IDs itself; the Jinja
-    template shipped in `tokenizer-compat/` is never used.
-    """
+    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
 
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
-        self._native_apply_chat_template_async = make_async(
+        self._apply_chat_template_async = make_async(
             self._apply_chat_template, executor=self._executor
         )
 
@@ -92,8 +90,7 @@ class Qwen4Renderer(HfRenderer):
             is PreTrainedTokenizerBase.apply_chat_template
         ):
             raise VLLMValidationError(
-                "The qwen4 tokenizer mode requires native chat encoding "
-                "(load the Qwen4 tokenizer with --trust-remote-code).",
+                "The qwen4 tokenizer mode requires native chat encoding.",
                 parameter="tokenizer_mode",
             )
 
@@ -103,7 +100,8 @@ class Qwen4Renderer(HfRenderer):
                 "Qwen4 native chat encoding does not accept a Jinja chat template.",
                 parameter="chat_template",
             )
-        if kwargs.pop("continue_final_message", False):
+        kwargs.pop("continue_final_message", None)
+        if params.continue_final_message:
             raise VLLMValidationError(
                 "Qwen4 native chat encoding does not support continuing "
                 "a final message.",
@@ -163,9 +161,7 @@ class Qwen4Renderer(HfRenderer):
             # Jinja-oriented joining changes its token IDs.
             normalize_for_jinja=False,
         )
-        token_ids = await self._render_with_timeout(
-            self._native_apply_chat_template_async(conversation, params)
-        )
+        token_ids = await self._apply_chat_template_async(conversation, params)
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data

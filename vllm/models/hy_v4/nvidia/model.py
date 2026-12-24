@@ -28,7 +28,6 @@ from collections.abc import Callable, Iterable, MutableSequence, Sequence
 from itertools import islice
 from typing import ClassVar
 
-import regex as re
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
@@ -44,7 +43,6 @@ from vllm.model_executor.layers.fused_moe import fused_moe_make_expert_params_ma
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
-from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.layers.steering import (
     SteeringHookPoint,
     share_steering_index_across_layers,
@@ -73,6 +71,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_reduce_scatter,
     sp_shard,
 )
+from vllm.models.hy_v4.common.mrope import set_token_rope
 from vllm.models.hy_v4.interventions import (
     interventions_configured,
     register_hy_v4_steering_buffers,
@@ -80,8 +79,14 @@ from vllm.models.hy_v4.interventions import (
     steer_and_capture_ihc,
     steer_block,
     steer_streams,
+    use_ihc_sequence_parallel,
 )
-from vllm.models.hy_v4.nvidia.mrope import set_token_rope
+from vllm.models.hy_v4.weight_utils import (
+    HYV4_MLP_MAPPER,
+    HYV4_PACKED_MODULES_MAPPING,
+    HYV4_WEIGHTS_MAPPER,
+    remap_block_fp8_scale,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
@@ -90,43 +95,10 @@ from .attention import (
     is_skip_topk_indexer_weight,
     sparse_layer_ids,
 )
-from .hc import HYV4HCHeadLayer, HYV4HCLayer
+from .hc import HYV4HCHeadLayer, HYV4HCLayer, IHCBoundary
 from .moe import HYV4FeedForward, HYV4MoEFused
 
 logger = init_logger(__name__)
-
-# Smallest step that shards the iHC rows; shorter ones keep them replicated.
-_IHC_SP_MIN_TOKENS = 1024
-
-
-def _use_ihc_sequence_parallel(
-    vllm_config: VllmConfig, *, enable_ihc: bool, supported: bool
-) -> bool:
-    """Whether the iHC rows (and every hook tensor) run on a TP token shard.
-
-    The sharded path hands each intervention hook a token shard (the
-    per-token steering index then no longer lines up with the rows) and
-    defers the attention / MLP all-reduces into a later reduce-scatter, so it
-    is turned off when steering, patching, or capture is configured.
-    """
-    parallel_config = vllm_config.parallel_config
-    speculative_config = vllm_config.speculative_config
-    return (
-        enable_ihc
-        and supported
-        and parallel_config.tensor_parallel_size > 1
-        and parallel_config.data_parallel_size == 1
-        and parallel_config.pipeline_parallel_size == 1
-        and parallel_config.prefill_context_parallel_size == 1
-        and parallel_config.decode_context_parallel_size == 1
-        and parallel_config.all2all_backend != "passthrough"
-        and vllm_config.lora_config is None
-        and not envs.VLLM_BATCH_INVARIANT
-        and (
-            speculative_config is None or not speculative_config.uses_aux_hidden_states
-        )
-        and not interventions_configured(vllm_config)
-    )
 
 
 def _normalize_hyv4_config(config: PreTrainedConfig) -> PreTrainedConfig:
@@ -137,6 +109,14 @@ def _normalize_hyv4_config(config: PreTrainedConfig) -> PreTrainedConfig:
     config.num_shared_experts = config.n_shared_experts
     config.route_norm = config.norm_topk_prob
     return config
+
+
+class IHCCarry(typing.NamedTuple):
+    """A decoder layer's MLP output whose iHC post step is still pending."""
+
+    mlp_out: torch.Tensor
+    residual: torch.Tensor
+    post_gates: torch.Tensor
 
 
 class HYV4DecoderLayer(nn.Module):
@@ -161,6 +141,7 @@ class HYV4DecoderLayer(nn.Module):
         prefix: str = "",
         topk_indices_buffer: torch.Tensor | None = None,
         ihc_sequence_parallel: bool = False,
+        kv_sharing_target_layer_name: str | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
@@ -188,6 +169,7 @@ class HYV4DecoderLayer(nn.Module):
             layer_idx=layer_idx,
             topk_indices_buffer=topk_indices_buffer,
             reduce_results=not self.defer_reduction,
+            kv_sharing_target_layer_name=kv_sharing_target_layer_name,
         )
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         if config.mlp_layer_types[layer_idx] == "dense":
@@ -224,6 +206,81 @@ class HYV4DecoderLayer(nn.Module):
                 ihc=self.enable_ihc,
                 is_last_layer=layer_idx == config.num_hidden_layers - 1,
             )
+        self.init_ihc_boundaries(fused=not self.hooks_configured(vllm_config))
+
+    @classmethod
+    def hooks_configured(cls, vllm_config: VllmConfig) -> bool:
+        """Whether steering, patching or capture can touch layers of this class."""
+        return cls.intervention_hooks and interventions_configured(vllm_config)
+
+    def init_ihc_boundaries(self, fused: bool = True) -> None:
+        """Build the fused iHC boundaries used by `forward_ihc_fused`.
+
+        A fused boundary folds a sub-block's post step into the next pre and
+        its RMSNorm (the MLP post into the next layer's), so the sub-block
+        outputs, the channels and the normed inputs the intervention hooks act
+        on are never tensors of their own. `fused=False` (a layer with hooks
+        on a server with steering, patching or capture configured) builds
+        none, which keeps the layer on the hooked `_forward_ihc`.
+        """
+        self.ihc_attn_boundary: IHCBoundary | None = None
+        self.ihc_mlp_boundary: IHCBoundary | None = None
+        if fused and self.enable_ihc and IHCBoundary.supported(self.config):
+            self.ihc_attn_boundary = IHCBoundary(
+                self.hc_attn_layer.hc_pre, self.input_layernorm
+            )
+            self.ihc_mlp_boundary = IHCBoundary(
+                self.hc_mlp_layer.hc_pre, self.post_attention_layernorm
+            )
+
+    def forward_ihc_fused(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        carry: IHCCarry | None,
+    ) -> IHCCarry:
+        """IHC forward that leaves the MLP post step to the next boundary.
+
+        `carry` is the previous layer's unfinished MLP post (`None` for the
+        first layer, whose `hidden_states` are the iHC channels). Finish the
+        returned carry with `hc_mlp_layer.post(*carry)`.
+        """
+        assert self.ihc_attn_boundary is not None
+        assert self.ihc_mlp_boundary is not None
+        full_num_tokens = positions.shape[-1]
+        sequence_parallel = hidden_states.shape[0] < full_num_tokens
+        if carry is None:
+            boundary = self.ihc_attn_boundary(
+                self.hc_attn_layer.prepare_input(hidden_states)
+            )
+        else:
+            boundary = self.ihc_attn_boundary(
+                carry.residual, carry.mlp_out, carry.post_gates
+            )
+        residual, hidden_states, post_gates = boundary
+        if sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
+        hidden_states = self._deferred_reduce(hidden_states, sequence_parallel)
+        residual, hidden_states, post_gates = self.ihc_mlp_boundary(
+            residual, hidden_states, post_gates
+        )
+        if sequence_parallel:
+            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+        hidden_states = self._deferred_reduce(
+            self.mlp(hidden_states), sequence_parallel
+        )
+        return IHCCarry(hidden_states, residual, post_gates)
+
+    def _deferred_reduce(
+        self, hidden_states: torch.Tensor, sequence_parallel: bool
+    ) -> torch.Tensor:
+        """Finish the TP reduction a sub-block skipped under `defer_reduction`."""
+        if not self.defer_reduction:
+            return hidden_states
+        if sequence_parallel:
+            return sp_reduce_scatter(hidden_states)
+        return tensor_model_parallel_all_reduce(hidden_states)
 
     def forward(
         self,
@@ -286,12 +343,7 @@ class HYV4DecoderLayer(nn.Module):
             positions=positions,
             hidden_states=hidden_states,
         )
-        if self.defer_reduction:
-            hidden_states = (
-                sp_reduce_scatter(hidden_states)
-                if use_ihc_sequence_parallel
-                else tensor_model_parallel_all_reduce(hidden_states)
-            )
+        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)
         hidden_states = steer(self, hidden_states, SteeringHookPoint.POST_ATTN)
         hidden_states = self.hc_attn_layer.post(hidden_states, residual, post_gates)
 
@@ -304,12 +356,7 @@ class HYV4DecoderLayer(nn.Module):
         if use_ihc_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
         hidden_states = self.mlp(hidden_states)
-        if self.defer_reduction:
-            hidden_states = (
-                sp_reduce_scatter(hidden_states)
-                if use_ihc_sequence_parallel
-                else tensor_model_parallel_all_reduce(hidden_states)
-            )
+        hidden_states = self._deferred_reduce(hidden_states, use_ihc_sequence_parallel)
         hidden_states = steer(self, hidden_states, SteeringHookPoint.MLP_OUT)
         hidden_states = self.hc_mlp_layer.post(hidden_states, residual, post_gates)
 
@@ -351,14 +398,15 @@ class HYV4Model(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.enable_ihc = getattr(config, "enable_ihc", False)
-        self.ihc_sequence_parallel = _use_ihc_sequence_parallel(
-            vllm_config,
-            enable_ihc=self.enable_ihc,
-            supported=self.supports_ihc_sequence_parallel,
+        # Off under interventions (see hy_v4/interventions.py).
+        self.ihc_sequence_parallel = use_ihc_sequence_parallel(
+            vllm_config, self.supports_ihc_sequence_parallel
         )
 
+        # The DFly drafter on the last stage embeds through the target table.
         if get_pp_group().is_first_rank or (
-            self.config.tie_word_embeddings and get_pp_group().is_last_rank
+            (self.config.tie_word_embeddings or self.dfly_enabled)
+            and get_pp_group().is_last_rank
         ):
             self.embed_tokens = VocabParallelEmbedding(
                 config.vocab_size,
@@ -389,6 +437,7 @@ class HYV4Model(nn.Module):
         self.pp_buffers = pp_topk_buffers(
             config, self.topk_indices_buffer, sparse_layer_ids(config)
         )
+        self.ihc_sp_min_tokens = envs.VLLM_RESIDUAL_SP_MIN_TOKENS
         if self.enable_ihc:
             # iHC head layer: merge the residual channels into one stream.
             if get_pp_group().is_last_rank:
@@ -494,7 +543,7 @@ class HYV4Model(nn.Module):
     ) -> torch.Tensor | IntermediateTensors:
         full_num_tokens = positions.shape[-1]
         use_ihc_sequence_parallel = is_sequence_parallel_active(
-            self.ihc_sequence_parallel, full_num_tokens, _IHC_SP_MIN_TOKENS
+            self.ihc_sequence_parallel, full_num_tokens, self.ihc_sp_min_tokens
         )
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -520,11 +569,28 @@ class HYV4Model(nn.Module):
 
         if use_ihc_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
-        for layer in islice(self.layers, self.start_layer, self.end_layer):
-            hidden_states, residual = layer(positions, hidden_states, residual)
+        layers = islice(self.layers, self.start_layer, self.end_layer)
+        if self.uses_fused_ihc():
+            carry: IHCCarry | None = None
+            for layer in layers:
+                carry = layer.forward_ihc_fused(positions, hidden_states, carry)
+            assert carry is not None
+            output = (
+                self.hc_head.fused_post(*carry, self.norm)
+                if get_pp_group().is_last_rank
+                else None
+            )
+            if output is not None:
+                if use_ihc_sequence_parallel:
+                    output = sp_all_gather(output)[:full_num_tokens]
+                return output
+            hidden_states = layer.hc_mlp_layer.post(*carry)
+        else:
+            for layer in layers:
+                hidden_states, residual = layer(positions, hidden_states, residual)
 
         if not get_pp_group().is_last_rank:
-            buffers = {k: v[: positions.shape[0]] for k, v in self.pp_buffers.items()}
+            buffers = {k: v[: positions.shape[-1]] for k, v in self.pp_buffers.items()}
             if self.enable_ihc:
                 # hidden_states is [num_tokens, hc, h]; flatten the channel dim
                 # for PP transfer (matches the 2D receive buffer).
@@ -559,6 +625,12 @@ class HYV4Model(nn.Module):
             SteeringHookPoint.MHC_STREAMS_FINAL,
         )
 
+    def uses_fused_ihc(self) -> bool:
+        return (
+            self.start_layer < self.end_layer
+            and self.layers[self.start_layer].ihc_attn_boundary is not None
+        )
+
     def load_fused_expert_weights(
         self,
         name: str,
@@ -587,175 +659,86 @@ class HYV4Model(nn.Module):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         skip_topk_layers = compute_skip_topk_layers(self.config)
-
-        # Must not be cached on `self`: `process_weights_after_loading` swaps in
-        # kernel-specific expert weights via `replace_parameter`, and a cache
-        # outliving this call would pin the pre-shuffle storage (OOM on large
-        # MoE) and make a later reload target orphaned tensors.
+        # Reload may replace parameters with kernel-specific tensors.
         params_dict = dict(self.named_parameters())
-        # Split per-expert mapping (V3 style): experts.0.gate_proj.weight
-        split_expert_params_mapping = self.get_expert_mapping()
+        expert_mapping = self.get_expert_mapping()
+        expert_prefix = ".experts.routed_experts."
+        fused_mapping = (
+            (".experts.gate_up_proj", f"{expert_prefix}w13_weight", ("w1", "w3")),
+            (".experts.down_proj", f"{expert_prefix}w2_weight", ("w2",)),
+        )
         loaded_params: set[str] = set()
 
-        base_layer = (
-            "base_layer." if any(".base_layer." in name for name in params_dict) else ""
-        )
-        # Fused expert mapping: experts.gate_up_proj (all experts in one tensor).
-        # The packed weights are owned by the RoutedExperts submodule, so the
-        # targets are experts.routed_experts.[base_layer.]w{13,2}_weight.
-        fused_expert_prefix = f".experts.routed_experts.{base_layer}"
-        fused_expert_params_mapping = [
-            (f"{fused_expert_prefix}w13_weight", ".experts.gate_up_proj", 0, "w1"),
-            (f"{fused_expert_prefix}w2_weight", ".experts.down_proj", 0, "w2"),
-        ]
-        num_experts = getattr(self.config, "num_experts", 0)
-
-        def _should_skip_missing_param(param_name: str) -> bool:
-            # Sparse checkpoints may contain indexer weights for layers that
-            # fall back to dense MLA on unsupported GPUs.
-            return ".indexer." in param_name
-
-        def _is_split_expert_weight(weight_name: str) -> bool:
-            """Whether this weight is in split (per-expert) format."""
-            # Split format: mlp.experts.<id>.gate_proj.weight
-            return bool(re.search(r"\.experts\.\d+\.", weight_name))
-
-        def _is_fused_expert_weight(weight_name: str) -> bool:
-            """Whether this weight is in fused (all-experts-packed) format."""
-            return ".experts.gate_up_proj" in weight_name or (
-                ".experts.down_proj" in weight_name
-                and not _is_split_expert_weight(weight_name)
-            )
-
-        for name, loaded_weight in weights:
+        for name, weight in HYV4_WEIGHTS_MAPPER.apply(weights):
             if is_skip_topk_indexer_weight(name, skip_topk_layers):
                 continue
             if self.config.tie_word_embeddings and "lm_head.weight" in name:
                 continue
-            # Names and stacked shard ids are normalized upstream by
-            # AutoWeightsLoader, through quant_config.get_cache_scale_mapper()
-            # and hf_to_vllm_mapper.
-            stacked_shard_id = getattr(loaded_weight, "shard_id", None)
-            # Skip loading extra bias for GPTQ models.
             if name.endswith(".bias") and name not in params_dict:
                 continue
 
-            # Determine per-weight whether this is fused or split format.
-            is_fused_expert = _is_fused_expert_weight(name)
-            expert_params_mapping = (
-                fused_expert_params_mapping
-                if is_fused_expert
-                else split_expert_params_mapping
-            )
+            fused = next((entry for entry in fused_mapping if entry[0] in name), None)
+            if fused is not None:
+                source, target, shards = fused
+                target = name.replace(source, target)
+                if is_pp_missing_parameter(target, self):
+                    continue
+                pieces = weight.chunk(2, dim=-2) if len(shards) == 2 else (weight,)
+                # Load every shard, even if an earlier one is not local.
+                successes = [
+                    self.load_fused_expert_weights(
+                        target, params_dict, piece, shard, self.config.num_experts
+                    )
+                    for shard, piece in zip(shards, pieces)
+                ]
+                if all(successes):
+                    loaded_params.add(target)
+                continue
 
-            is_expert_weight = False
-            loaded_expert_param_names: set[str] = set()
-            for mapping in expert_params_mapping:
-                param_name, weight_name, expert_id, shard_id = mapping
+            is_expert = False
+            for param_name, weight_name, expert_id, shard_id in expert_mapping:
                 if weight_name not in name:
                     continue
-
-                # This is an expert weight and must not be attempted as any
-                # other kind of weight later on.
-                is_expert_weight = True
-
-                # Do not modify `name`: the loop may continue past this point.
-                name_mapped = name.replace(weight_name, param_name)
-                if is_pp_missing_parameter(name_mapped, self):
+                is_expert = True
+                target = name.replace(weight_name, param_name)
+                if is_pp_missing_parameter(target, self):
                     continue
-                if is_fused_expert:
-                    if "experts.gate_up_proj" in name:
-                        chunks = loaded_weight.chunk(2, dim=-2)
-                        success_w1 = self.load_fused_expert_weights(
-                            name_mapped, params_dict, chunks[0], "w1", num_experts
-                        )
-                        success_w3 = self.load_fused_expert_weights(
-                            name_mapped, params_dict, chunks[1], "w3", num_experts
-                        )
-                        success = success_w1 and success_w3
-                    else:
-                        success = self.load_fused_expert_weights(
-                            name_mapped,
-                            params_dict,
-                            loaded_weight,
-                            shard_id,
-                            num_experts,
-                        )
-                    if success:
-                        name = name_mapped
-                        break
-                else:
-                    # Split per-expert format (V3 style).
-                    if name_mapped not in params_dict:
-                        if _should_skip_missing_param(name_mapped):
-                            continue
+                if target not in params_dict:
+                    if ".indexer." not in target:
                         logger.warning_once(
-                            "Skipping unknown checkpoint weight: %s",
-                            name_mapped,
+                            "Skipping unknown checkpoint weight: %s", target
                         )
-                        continue
-                    param = params_dict[name_mapped]
-                    # Ask the weight loader whether it succeeded, otherwise we
-                    # may skip experts that have other available replicas.
-                    weight_loader: Callable[..., typing.Any] = param.weight_loader
-                    success = weight_loader(
-                        param,
-                        loaded_weight,
-                        name_mapped,
-                        shard_id=shard_id,
-                        expert_id=expert_id,
-                        return_success=True,
-                    )
-                if success:
-                    if not is_fused_expert:
-                        loaded_expert_param_names.add(name_mapped)
-                        continue
-                    name = name_mapped
-                    break
-            else:
-                if loaded_expert_param_names:
-                    loaded_params.update(loaded_expert_param_names)
                     continue
-                if is_expert_weight:
-                    # An expert weight that is not mapped to this rank.
-                    continue
-                if "gate.e_score_correction_bias" in name:
-                    name = name.replace("gate.e_score_correction_bias", "expert_bias")
-                if "router.gate." in name:
-                    name = name.replace("router.", "")
-                if "hc_fn" in name:
-                    name = name.replace("hc_fn", "hc_fn.weight")
-                if "hc_head_fn" in name:
-                    name = name.replace("hc_head_fn", "hc_head_fn.weight")
-
-                if is_pp_missing_parameter(name, self):
-                    continue
-
-                if (
-                    isinstance(self.quant_config, Fp8Config)
-                    and self.quant_config.weight_block_size is not None
-                    and name.endswith(".scale")
+                param = params_dict[target]
+                if param.weight_loader(
+                    param,
+                    weight,
+                    target,
+                    shard_id=shard_id,
+                    expert_id=expert_id,
+                    return_success=True,
                 ):
-                    name = name.removesuffix(".scale") + ".weight_scale_inv"
-                    if loaded_weight.dtype == torch.uint8:
-                        # UINT8 stores UE8M0 exponents, not numeric scales.
-                        loaded_weight = loaded_weight.view(torch.float8_e8m0fnu)
+                    loaded_params.add(target)
+                # Continue through all physical replicas of this logical expert.
+            if is_expert or is_pp_missing_parameter(name, self):
+                continue
 
-                if name not in params_dict:
-                    if _should_skip_missing_param(name):
-                        continue
-                    logger.warning_once(
-                        "Skipping unknown checkpoint weight: %s",
-                        name,
-                    )
-                    continue
+            name, weight = remap_block_fp8_scale(name, weight, self.quant_config)
 
-                param = params_dict[name]
-                weight_loader = getattr(param, "weight_loader", default_weight_loader)
-                if stacked_shard_id is None:
-                    weight_loader(param, loaded_weight)
-                else:
-                    weight_loader(param, loaded_weight, stacked_shard_id)
+            if name not in params_dict:
+                if ".indexer." not in name:
+                    logger.warning_once("Skipping unknown checkpoint weight: %s", name)
+                continue
+
+            param = params_dict[name]
+            loader: Callable[..., typing.Any] = getattr(
+                param, "weight_loader", default_weight_loader
+            )
+            stacked_shard = getattr(weight, "shard_id", None)
+            if stacked_shard is None:
+                loader(param, weight)
+            else:
+                loader(param, weight, stacked_shard)
             loaded_params.add(name)
 
         return loaded_params
@@ -764,21 +747,13 @@ class HYV4Model(nn.Module):
 class HYV4ForCausalLM(nn.Module, SupportsPP, SupportsLoRA):
     model_cls = HYV4Model
 
-    hf_to_vllm_mapper = WeightsMapper(
+    hf_to_vllm_mapper = HYV4_MLP_MAPPER | WeightsMapper(
         orig_to_new_stacked={
             ".q_a_proj": (".fused_qkv_a_proj", 0),
             ".kv_a_proj_with_mqa": (".fused_qkv_a_proj", 1),
-            ".mlp.gate_proj": (".mlp.gate_up_proj", 0),
-            ".mlp.up_proj": (".mlp.gate_up_proj", 1),
-            ".shared_experts.gate_proj": (".shared_experts.gate_up_proj", 0),
-            ".shared_experts.up_proj": (".shared_experts.gate_up_proj", 1),
         }
     )
-    packed_modules_mapping = {
-        "gate_up_proj": ["gate_proj", "up_proj"],
-        # MLA runs both latent down-projections as one GEMM.
-        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
-    }
+    packed_modules_mapping = HYV4_PACKED_MODULES_MAPPING
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()

@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode, header};
@@ -20,6 +19,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::state::{AppState, PatchSidecar};
+use crate::utils::Json;
 
 /// Upper bound on a proxied request body. Sweep requests are small JSON grids;
 /// this only guards against unbounded buffering of a hostile body.

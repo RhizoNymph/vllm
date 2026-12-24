@@ -138,6 +138,22 @@ def is_qwen4_exp_mtp_layer(layer_idx: int, num_hidden_layers: int) -> bool:
     return layer_idx >= num_hidden_layers
 
 
+def qwen4_exp_hooks_live(
+    vllm_config: VllmConfig, *, layer_idx: int, num_hidden_layers: int
+) -> bool:
+    """Whether a decoder layer's hooks are live.
+
+    True for a backbone layer on a server with steering, patching or capture
+    configured: the layers :func:`init_qwen4_exp_interventions` gives an
+    :class:`HCStreamGeometry`. Such a layer must hand its hooks complete
+    tensors, so the platform files also read this to keep a fusion that hides
+    one (the NVIDIA deferred shared-expert add) off the layer.
+    """
+    return not is_qwen4_exp_mtp_layer(
+        layer_idx, num_hidden_layers
+    ) and interventions_configured(vllm_config)
+
+
 def qwen4_exp_hook_widths(
     geometry: HCStreamGeometry, *, is_last_layer: bool
 ) -> dict[SteeringHookPoint, int]:
@@ -171,9 +187,9 @@ def init_qwen4_exp_interventions(
     shard of the token axis, while ``steering_index``, patch slots and
     capture rows are indexed by global token position.
     """
-    if is_qwen4_exp_mtp_layer(layer_idx, num_hidden_layers):
-        return None
-    if not interventions_configured(vllm_config):
+    if not qwen4_exp_hooks_live(
+        vllm_config, layer_idx=layer_idx, num_hidden_layers=num_hidden_layers
+    ):
         return None
     if is_hc_sequence_parallel_enabled(vllm_config):
         raise Qwen4ExpInterventionConfigError(

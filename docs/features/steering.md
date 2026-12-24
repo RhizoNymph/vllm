@@ -32,16 +32,16 @@ Steering is wired into the following decoder architectures:
 - Gemma family: `gemma2`, `gemma3`, `gemma3n`, `gemma4`
 - Mixtral / MoE: `mixtral`, `phimoe`, `deepseek_v2`, `glm4_moe`,
   `glm4_moe_lite`, `exaone_moe`, `granitemoe`, `granitemoeshared`,
-  `ernie45_moe`, `openpangu`, `minimax_m2`, `param2moe`
+  `ernie45_moe`, `openpangu`, `minimax_m2`
 - GLM / ChatGLM: `glm4`
 - InternLM family: `internlm2`, `interns1_pro`, `iquest_loopcoder`
 - Olmo family: `olmo_hybrid`
-- Exaone family: `exaone`, `exaone4`
+- Exaone family: `exaone4`
 - Plamo family: `plamo3`
 - Step family: `step1`, `step3_text`, `step3p5`
 - Molmo family: `molmo`, `molmo2`
 - Falcon / Command: `falcon`, `commandr`
-- Other: `AXK1`, `hyperclovax`, `opt`, `orion`, `mimo_v2`
+- Other: `hyperclovax`, `opt`, `orion`, `mimo_v2`
 - Added upstream after the 08-19 sync, all with the five-hook set unless
   noted: `ricursive`, `k2_horizon`, `lfm3` (conv and attention layers; also
   the LFM3 VL / audio / omni wrappers), `domyn_edge`, `zaya`, `cohere_compass`
@@ -88,6 +88,13 @@ This covers, among the registry's Transformers-backed entries:
 - Composite models built through the backend (e.g. `aria`, or Llava with
   `--model-impl transformers`): their language model is hooked; vision towers
   are not
+- Moved to the backend by upstream in the 12-23 sync: `AXK1`, `param2moe`
+  (both `TransformersMoEForCausalLM`) and `exaone`
+  (`TransformersForCausalLM`). Their native files, which carried hand-placed
+  hooks, are gone; the generic installer now covers them, but none of the
+  three has been run with interventions since the move
+
+`dbrx` was removed upstream in the same sync, and its hooks with it.
 
 A decoder layer whose forward the backend cannot analyse fails model loading
 with `UnsupportedInterventionLayout` when an intervention is configured,
@@ -206,7 +213,7 @@ The full HTTP surface (packed per-request vectors, clamps and their
 exactness edges, `/v1/steering/set|clear`, named modules, request-level
 400s) is exercised against a live `vllm serve` process by the collected,
 CUDA-gated suite in
-`tests/entrypoints/serve/e2e/test_server_steering_e2e.py`; the manual
+`tests/entrypoints/e2e/serve/interp/test_server_steering_e2e.py`; the manual
 `tests/gpu_clamp_validate.py` script remains for ad-hoc runs.
 
 Also supported:

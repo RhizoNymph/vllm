@@ -27,9 +27,9 @@ from vllm.model_executor.layers.steering import (
     SteeringHookPoint,
 )
 from vllm.models.hy_v4 import interventions as hy_iv
+from vllm.models.hy_v4_flash.common import vl_model as flash_vl
 from vllm.models.hy_v4_flash.nvidia import attention as flash_attn
 from vllm.models.hy_v4_flash.nvidia import model as flash
-from vllm.models.hy_v4_flash.nvidia import vl_model as flash_vl
 
 N, H, T = 2, 4, 3
 IHC_HOOKS = [
@@ -77,6 +77,7 @@ def _hf_config(*, num_layers=3, engram=None):
 
 def _built_layer(monkeypatch, *, layer_idx=1, steering=True):
     monkeypatch.setattr(flash_attn, "HYV4FlashAttention", _Attn)
+    monkeypatch.setattr(flash, "HYV4FlashAttention", _Attn)
     monkeypatch.setattr(flash, "RMSNorm", lambda *a, **k: Scale(1.0))
     monkeypatch.setattr(flash, "HYV4FlashFeedForward", lambda *a, **k: Const(5.0))
     monkeypatch.setattr(flash, "HYV4FlashMoE", lambda *a, **k: Const(5.0))
@@ -165,11 +166,22 @@ def test_engram_forward_steers_final_channels(monkeypatch):
         offsets=torch.zeros(1, 1, dtype=torch.int32),
         prepare_hashes_with_output=lambda *a, **k: None,
     )
+    monkeypatch.setattr(
+        flash,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
     model = bare(
         flash.HYV4FlashModel,
         config=_hf_config(engram=[1]),
         layers=nn.ModuleList([first, last]),
+        start_layer=0,
+        end_layer=2,
+        rotary_embs=[],
         engram_hash=hash_state,
+        engram_prefetch_stream=None,
+        engram_metadata_layer="model.layers.0.self_attn.attn",
+        pp_buffers={},
         hc_head=_Head(),
         norm=Scale(1.0),
     )
@@ -184,6 +196,29 @@ def test_engram_forward_steers_final_channels(monkeypatch):
 
     set_global_vector(last, "mhc_streams_final", torch.zeros(N * H), num_tokens=T)
     assert torch.equal(model(ids, _pos()), base)
+
+
+def test_fused_ihc_boundaries_off_under_interventions(monkeypatch):
+    """A hooked Flash layer builds no fused iHC boundary; an unhooked one may."""
+    assert _built_layer(monkeypatch, steering=True).ihc_attn_boundary is None
+    monkeypatch.setattr(
+        flash.HYV4DecoderLayer, "hooks_configured", classmethod(lambda cls, vc: False)
+    )
+    seen = {}
+
+    def _init(self, fused=True):
+        seen["fused"] = fused
+        self.ihc_attn_boundary = self.ihc_mlp_boundary = None
+
+    monkeypatch.setattr(flash.HYV4FlashDecoderLayer, "init_ihc_boundaries", _init)
+    _built_layer(monkeypatch, steering=True)
+    assert seen["fused"] is True
+
+
+def test_amd_flash_layer_is_unhooked():
+    from vllm.models.hy_v4_flash.amd import model as flash_amd
+
+    assert flash_amd.HYV4FlashDecoderLayer.intervention_hooks is False
 
 
 def test_flash_model_keeps_backbone_init_and_no_sequence_parallel():

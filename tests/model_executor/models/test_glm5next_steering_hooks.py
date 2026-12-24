@@ -461,14 +461,25 @@ def _decode_config(backend, *, steering):
     return cfg
 
 
+def _allow_specialized_decode(monkeypatch):
+    """Every deployment and platform check passes; only interventions decide."""
+    from vllm.models.glm5next.nvidia.specialized_decode import policy as sd_policy
+
+    monkeypatch.setattr(sd_runtime, "_unsupported_deployment", lambda cfg: [])
+    monkeypatch.setattr(sd_policy, "unsupported_platform", lambda cfg, policy: [])
+    monkeypatch.setattr(
+        sd_policy, "platform_policy", lambda cfg, policy, strict=False: policy
+    )
+
+
 def test_specialized_decode_kept_without_interventions(monkeypatch):
-    monkeypatch.setattr(sd_runtime, "unsupported", lambda cfg: [])
+    _allow_specialized_decode(monkeypatch)
     got = sd_runtime.specialized_decode_config(_decode_config("auto", steering=False))
     assert got is not None and got.capture_sizes == (1, 2)
 
 
 def test_specialized_decode_off_under_interventions(monkeypatch):
-    monkeypatch.setattr(sd_runtime, "unsupported", lambda cfg: [])
+    _allow_specialized_decode(monkeypatch)
     assert (
         sd_runtime.specialized_decode_config(_decode_config("auto", steering=True))
         is None

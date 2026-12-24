@@ -3,13 +3,15 @@
 """Which implementation the Inkling2 decoder layers use.
 
 - `NATIVE`: the upstream kernels (NVFP4 / MXFP8 experts, fused `qkvr`,
-  unquantized embeddings), for SM90 / SM100 / SM12x with the checkpoint's
-  `Inkling2QuantConfig` or no quantization config. Unchanged from upstream.
+  unquantized embeddings), for the checkpoint's `Inkling2QuantConfig` on
+  every device upstream supports (SM8x included, where the experts run on
+  Humming), and for no quantization config on SM90 / SM100 / SM12x.
+  Unchanged from upstream.
 - `QUANT_METHOD`: the routed experts are a standard `RoutedExperts` and the
   attention / embedding linears take the quantization config, so any vLLM
   quantization method (e.g. the GGUF plugin's) supplies the kernels. Used for
-  every non-Inkling2 quantization config, and on SM8x (no FP4 / FP8 tensor
-  cores) also without one (the BF16 reference).
+  every non-Inkling2 quantization config, and on SM8x also without one (the
+  BF16 reference: upstream has no BF16 experts).
 
 See `notes/inkling2-expert-interface.md` for the contract a quantization
 method implements.
@@ -72,12 +74,8 @@ def select_inkling2_backend(
     if sm8x is None:
         sm8x = is_sm8x()
     if isinstance(quant_config, Inkling2QuantConfig):
-        if sm8x:
-            raise Inkling2UnsupportedError(
-                "The Inkling2 NVFP4 / MXFP8 checkpoints need SM90 or newer "
-                "(FP4 / FP8 tensor cores); on SM8x serve a GGUF or BF16 "
-                "export instead"
-            )
+        # The checkpoint's NVFP4 / MXFP8 experts: upstream runs them on
+        # SM8x too (`Inkling2QuantConfig.get_min_capability() == 80`).
         return Inkling2LayerQuant(Inkling2Backend.NATIVE, native=quant_config)
     if quant_config is None and not sm8x:
         return Inkling2LayerQuant(Inkling2Backend.NATIVE)

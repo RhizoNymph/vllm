@@ -10,7 +10,6 @@ running partial block. Residual blocks are stored in bf16; mixes are fp32.
 Looped checkpoints (`loop_config`) are `Inkling2LoopModel` (`loop.py`).
 """
 
-from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import Any
 
@@ -80,7 +79,7 @@ from .moe import Inkling2MoE, QuantFormat
 from .ops.allreduce import Inkling2AllReduceWorkspace
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
-from .ops.gemv import sm12x_bf16_gemv, use_sm12x_bf16_gemv
+from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
 from .ops.norm import rms_norm
 from .ops.seq_parallel import SeqParallel
 from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv, conv_metadata
@@ -102,9 +101,9 @@ class Inkling2LogitsProcessor(LogitsProcessor):
                 lm_head.quant_method,
                 (UnquantizedEmbeddingMethod, UnquantizedLinearMethod),
             )
-            and use_sm12x_bf16_gemv(hidden_states, lm_head.weight, embedding_bias)
+            and use_sm12x_bf16_ll_gemm(hidden_states, lm_head.weight, embedding_bias)
         ):
-            return sm12x_bf16_gemv(
+            return sm12x_bf16_ll_gemm(
                 hidden_states, lm_head.weight, embedding_bias, out_dtype=torch.float32
             )
         return super()._apply_head(lm_head, hidden_states, embedding_bias)
@@ -208,6 +207,7 @@ class Inkling2DecoderLayer(nn.Module):
                 kernel_size=config.sconv_kernel_size,
                 prefix=f"{prefix}.conv_state" + (f".pass{p}" if p else ""),
                 replicate_hidden=True,
+                sparse_history=True,
             )
             for p in range(num_passes)
         )
@@ -944,6 +944,9 @@ class Inkling2ForConditionalGeneration(
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
 
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.logits_processor(self.lm_head, hidden_states, skip_gather=True)
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
@@ -954,7 +957,6 @@ class Inkling2ForConditionalGeneration(
             "mlp_queries": num_layers,
         }
         loaded: set[str] = set()
-        loaded_shards: set[tuple[str, int]] = set()
         visual_weights: list[tuple[str, torch.Tensor]] = []
         quant_method = self.quant.uses_quant_method
         split = self.quant.split_attention_linears
@@ -1008,19 +1010,11 @@ class Inkling2ForConditionalGeneration(
             )
             if shard_id is None:
                 loader(param, weight)
-                loaded.add(name)
             else:
                 loader(param, weight, shard_id)
-                loaded_shards.add((name, shard_id))
-        num_shards = Counter(new for new, _ in shards.values())
-        for name, count in Counter(name for name, _ in loaded_shards).items():
-            fused = next(f for f in num_shards if f in name)
-            if count == num_shards[fused]:
-                loaded.add(name)
+            loaded.add(name)
         if self.visual is not None:
             loaded |= {f"visual.{n}" for n in self.visual.load_weights(visual_weights)}
-        if missing := params.keys() - loaded:
-            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         return loaded
 
 

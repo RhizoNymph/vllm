@@ -3,9 +3,11 @@
 """The SM8x-path Triton kernels compile for SM86 / SM89 within their
 shared-memory limit (no GPU needed; see `sm8x_compile_harness.py`).
 
-Upstream's kernels issue `griddepcontrol` (SM90+ PTX) unconditionally and
-take TMA paths for large batches, so on SM86 most of them fail in ptxas;
-this pins the PDL / TMA guards of `vllm/models/inkling2/nvidia/ops`.
+`griddepcontrol` is SM90+ PTX and the TMA paths need SM90+, so on SM86 an
+unguarded kernel fails in ptxas; this pins the PDL / TMA / shared-memory
+guards of `vllm/models/inkling2/nvidia/ops` (upstream's `launch_pdl`
+constexpr, `current_platform.is_arch_support_pdl()` and
+`get_max_shared_memory_bytes()`) for every kernel the SM8x path launches.
 """
 
 import importlib.util

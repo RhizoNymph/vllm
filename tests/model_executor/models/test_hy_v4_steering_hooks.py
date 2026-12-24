@@ -36,10 +36,10 @@ from vllm.model_executor.layers.steering import (
 )
 from vllm.models.hy_v4 import interventions as hy_iv
 from vllm.models.hy_v4.amd import model as hy_amd
+from vllm.models.hy_v4.common import vl_model as hy_vl
 from vllm.models.hy_v4.nvidia import dfly as hy_dfly
 from vllm.models.hy_v4.nvidia import model as hy_nv
 from vllm.models.hy_v4.nvidia import mtp as hy_mtp
-from vllm.models.hy_v4.nvidia import vl_model as hy_vl
 
 N, H, T = 2, 4, 3
 PLATFORMS = [hy_nv, hy_amd]
@@ -107,6 +107,9 @@ def _bare_layer(mod, *, ihc=True, cls=None, layer_idx=1):
         mlp=Const(5.0),
         hc_attn_layer=_HC(),
         hc_mlp_layer=_HC(),
+        # No fused iHC boundaries: the hooked forward (see init_ihc_boundaries).
+        ihc_attn_boundary=None,
+        ihc_mlp_boundary=None,
     )
 
 
@@ -227,6 +230,7 @@ def _bare_model(mod, layers):
         end_layer=len(layers),
         enable_ihc=True,
         ihc_sequence_parallel=False,
+        ihc_sp_min_tokens=1024,
         hc_head=_Head(),
         norm=Scale(1.0),
         dfly_enabled=False,
@@ -286,6 +290,10 @@ def _stub_ctors(monkeypatch, mod, cls):
     if "feed_forward_cls" in vars(mod.HYV4DecoderLayer):
         monkeypatch.setattr(
             cls, "feed_forward_cls", staticmethod(lambda *a, **k: Const(5.0))
+        )
+    if "attention_cls" in vars(mod.HYV4DecoderLayer):
+        monkeypatch.setattr(
+            cls, "attention_cls", staticmethod(lambda *a, **k: _Attn(3.0))
         )
 
 
@@ -426,18 +434,54 @@ def _sp_config(*, steering):
     )
     cfg.lora_config = None
     cfg.speculative_config = None
+    cfg.model_config.hf_text_config = SimpleNamespace(enable_ihc=True)
     return cfg
 
 
-def test_ihc_sequence_parallel_off_under_interventions(monkeypatch):
-    monkeypatch.setattr(hy_nv.envs, "VLLM_BATCH_INVARIANT", False)
-    assert hy_nv._use_ihc_sequence_parallel(
-        _sp_config(steering=False), enable_ihc=True, supported=True
-    )
-    assert not hy_nv._use_ihc_sequence_parallel(
-        _sp_config(steering=True), enable_ihc=True, supported=True
-    )
-    assert calls((hy_nv.HYV4Model, "__init__"), "_use_ihc_sequence_parallel")
+@pytest.mark.parametrize("mod", PLATFORMS, ids=["nvidia", "amd"])
+def test_ihc_sequence_parallel_off_under_interventions(monkeypatch, mod):
+    from vllm.models.hy_v4.common import sequence_parallel as hy_sp
+
+    monkeypatch.setattr(hy_sp.envs, "VLLM_BATCH_INVARIANT", False)
+    assert hy_iv.use_ihc_sequence_parallel(_sp_config(steering=False), True)
+    assert not hy_iv.use_ihc_sequence_parallel(_sp_config(steering=True), True)
+    assert not hy_iv.use_ihc_sequence_parallel(_sp_config(steering=False), False)
+    assert calls((mod.HYV4Model, "__init__"), "use_ihc_sequence_parallel")
+
+
+@pytest.mark.parametrize("steering", [True, False])
+def test_fused_ihc_boundaries_off_under_interventions(monkeypatch, steering):
+    """The fused boundaries never materialize the hook tensors."""
+
+    class _Boundary:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        @staticmethod
+        def supported(config):
+            return True
+
+    monkeypatch.setattr(hy_nv, "IHCBoundary", _Boundary)
+    layer = _built_layer(monkeypatch, hy_nv, steering=steering)
+    assert (layer.ihc_attn_boundary is None) == steering
+    assert (layer.ihc_mlp_boundary is None) == steering
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [hy_mtp.HYV4MTPDecoderLayer, hy_dfly.HYV4DFlyDecoderLayer],
+    ids=["mtp", "dfly"],
+)
+def test_draft_blocks_keep_fused_ihc_boundaries(cls):
+    assert not cls.hooks_configured(_vllm_config(steering=True))
+    assert hy_nv.HYV4DecoderLayer.hooks_configured(_vllm_config(steering=True))
+    assert not hy_nv.HYV4DecoderLayer.hooks_configured(_vllm_config(steering=False))
+
+
+def test_amd_draft_block_is_unhooked():
+    from vllm.models.hy_v4.amd import dfly as hy_amd_dfly
+
+    assert hy_amd_dfly.HYV4DFlyDecoderLayer.intervention_hooks is False
 
 
 def test_vl_wrapper_builds_the_hooked_language_model():

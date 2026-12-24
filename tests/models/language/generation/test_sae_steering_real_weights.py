@@ -19,7 +19,7 @@ Skip semantics (matching the existing ``*_real_weights`` tests in
   (gated repo, network error, etc.) → skip.
 
 The CPU loader unit tests in
-``tests/entrypoints/openai/test_sae_loader.py`` cover the read /
+``tests/entrypoints/unit_tests/openai/test_sae_loader.py`` cover the read /
 subset / merge contract on synthetic on-disk fixtures and do not
 require a GPU.
 

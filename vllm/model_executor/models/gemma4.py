@@ -20,6 +20,7 @@
 
 from collections.abc import Iterable
 from dataclasses import replace
+from functools import partial
 from itertools import islice
 from typing import ClassVar
 
@@ -28,7 +29,7 @@ from torch import nn
 
 from vllm import _custom_ops as ops
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import CacheConfig, VllmConfig
+from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config_or_none
 from vllm.config.utils import getattr_iter
 from vllm.distributed import (
     get_pp_group,
@@ -36,10 +37,17 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
-from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import get_act_and_mul_fn
-from vllm.model_executor.layers.activation_capture import maybe_capture_residual
+from vllm.model_executor.layers.activation_capture import (
+    capture_site_allowed,
+    get_active_capture_manager,
+    maybe_capture_residual,
+)
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import (
+    get_attention_context,
+    unified_kv_cache_update,
+)
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEFactory,
     GateLinear,
@@ -48,6 +56,8 @@ from vllm.model_executor.layers.fused_moe import (
 from vllm.model_executor.layers.fused_moe.router.base_router import (
     get_moe_padding_mask,
 )
+from vllm.model_executor.layers.fusion.fused_act_quant import maybe_fused_act_quant
+from vllm.model_executor.layers.intervention_common import interventions_configured
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -74,7 +84,10 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import _encode_layer_name
+from vllm.v1.attention.backend import AttentionLayer, AttentionMetadata
 from vllm.v1.attention.backends.utils import KVSharingFastPrefillMetadata
+from vllm.v1.kv_cache_interface import is_quantized_kv_cache
 
 from .interfaces import (
     EagleModelMixin,
@@ -93,8 +106,6 @@ from .utils import (
     make_layers,
     maybe_prefix,
 )
-
-logger = init_logger(__name__)
 
 
 def _gemma4_layer_weights_mapper(config) -> WeightsMapper:
@@ -339,7 +350,7 @@ class Gemma4MLP(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(x)
-        x = self.act_fn(gate_up)
+        x = maybe_fused_act_quant(self.act_fn, gate_up, self.down_proj)
         x, _ = self.down_proj(x)
         return x
 
@@ -428,6 +439,33 @@ class Gemma4Router(nn.Module):
         return router_logits
 
 
+def _forward_with_kv_reader(
+    reader_name: str,
+    layer: AttentionLayer,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    kv_cache: torch.Tensor,
+    attn_metadata: AttentionMetadata,
+    output: torch.Tensor,
+    output_scale: torch.Tensor | None = None,
+    output_block_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Run the producer's queries using the shared reader's logits-row metadata."""
+    reader_metadata, reader, reader_cache, _ = get_attention_context(reader_name)
+    return reader.impl.forward(
+        reader,
+        query,
+        key,
+        value,
+        reader_cache,
+        reader_metadata,
+        output=output,
+        output_scale=output_scale,
+        output_block_scale=output_block_scale,
+    )
+
+
 class Gemma4Attention(nn.Module):
     def __init__(
         self,
@@ -440,6 +478,7 @@ class Gemma4Attention(nn.Module):
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         attn_logits_soft_cap: float | None = None,
+        full_attention_mm_prefix: bool = False,
         prefix: str = "",
     ) -> None:
         super().__init__()
@@ -584,7 +623,42 @@ class Gemma4Attention(nn.Module):
             # window; the runner keeps the full range and the kernel bounds it
             # per-query here.
             mm_prefix_clamp_sliding_window=self.is_sliding,
+            use_mm_prefix=self.is_sliding or full_attention_mm_prefix,
             prefix=f"{prefix}.attn",
+        )
+        self.fast_prefill_reader_layer_name: str | None = None
+
+    def forward_kv_only(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute K/V and write them to the KV cache, without attention.
+
+        Returns:
+            The dummy dependency of the cache update, which keeps torch.compile
+            from eliminating it when this layer's attention does not run.
+
+        """
+        qkv, _ = self.qkv_proj(hidden_states)
+        k, v = qkv[..., self.q_size :].split([self.kv_size, self.kv_size], dim=-1)
+
+        k = k.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        k = self.k_norm(k)
+        k = k.flatten(-2, -1)
+        k, _ = self.rotary_emb(positions, k, None)
+
+        v = v.unflatten(-1, (self.num_kv_heads, self.head_dim))
+        v = self.v_norm(v)
+        v = v.flatten(-2, -1)
+
+        attn = self.attn
+        k = k.view(-1, attn.num_kv_heads, attn.head_size)
+        v = v.view(-1, attn.num_kv_heads, attn.head_size_v)
+        if attn.use_direct_call:
+            return unified_kv_cache_update(k, v, attn.layer_name)
+        return torch.ops.vllm.unified_kv_cache_update(
+            k, v, _encode_layer_name(attn.layer_name)
         )
 
     def forward(
@@ -593,9 +667,13 @@ class Gemma4Attention(nn.Module):
         hidden_states: torch.Tensor,
         **kwargs,
     ) -> torch.Tensor:
-        if self.is_kv_shared_layer:
-            # Shared KV: only Q is projected; K/V come from the target layer.
-            q, _ = self.q_proj(hidden_states)
+        if self.is_kv_shared_layer or self.fast_prefill_reader_layer_name is not None:
+            if self.is_kv_shared_layer:
+                q, _ = self.q_proj(hidden_states)
+            else:
+                # The split producer already cached K/V for the full prompt.
+                qkv, _ = self.qkv_proj(hidden_states)
+                q = qkv[..., : self.q_size]
             q = q.unflatten(-1, (self.num_heads, self.head_dim))
             q = self.q_norm(q)
             q = q.flatten(-2, -1)
@@ -626,12 +704,34 @@ class Gemma4Attention(nn.Module):
         return output
 
 
+def _post_attn_hook_configured(layer_idx: int) -> bool:
+    """Whether an editing intervention can be registered at this layer's post_attn.
+
+    Read from the ``VllmConfig`` the model is being built under, like
+    ``register_steering_buffers`` reads its ``--interp-site`` allowlist. A
+    layer built outside a model build (unit tests) keeps the hook site.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None:
+        return True
+    if not interventions_configured(vllm_config):
+        return False
+    sites = vllm_config.interp_sites
+    return sites is None or sites.allows(layer_idx, SteeringHookPoint.POST_ATTN.value)
+
+
 class Gemma4DecoderLayer(nn.Module):
+    # Whether steering, patching, SAE or clamps can touch post_attn on this
+    # layer; set in __init__. The default keeps the hook site for a layer built
+    # without it (unit tests).
+    _post_attn_hooked: bool = True
+
     def __init__(
         self,
         config,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
+        full_attention_mm_prefix: bool = False,
         prefix: str = "",
         max_steering_tokens: int = 1,
         max_steering_configs: int = 0,
@@ -653,6 +753,10 @@ class Gemma4DecoderLayer(nn.Module):
             max_steering_configs=max_steering_configs,
             dtype=steering_dtype,
         )
+        # Capture is checked at trace time, see ``_post_attn_site_live``.
+        # Decides between the hooked post-attention add and upstream's fused
+        # add+norm.
+        self._post_attn_hooked = _post_attn_hook_configured(layer_idx)
 
         # Gemma4 uses different head dimensions for sliding vs full attention
         layer_config = config.per_layer_config[layer_idx]
@@ -669,6 +773,7 @@ class Gemma4DecoderLayer(nn.Module):
             cache_config=cache_config,
             quant_config=quant_config,
             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
+            full_attention_mm_prefix=full_attention_mm_prefix,
             prefix=f"{prefix}.self_attn",
         )
 
@@ -788,6 +893,18 @@ class Gemma4DecoderLayer(nn.Module):
         # Layer scalar (loaded from checkpoint) — applies to ALL text layers
         self.register_buffer("layer_scalar", torch.ones(1))
 
+    def _post_attn_site_live(self) -> bool:
+        """Whether the post_attn residual must be materialized ahead of the norm.
+
+        Both terms are fixed for the process lifetime (buffers are registered
+        at build, the capture manager and its site allowlist are installed
+        before the first forward), so ``torch.compile`` traces one branch.
+        """
+        return self._post_attn_hooked or (
+            get_active_capture_manager() is not None
+            and capture_site_allowed(self.layer_idx, "post_attn")
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -816,17 +933,27 @@ class Gemma4DecoderLayer(nn.Module):
         )
 
         hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = hidden_states + residual
-        maybe_capture_residual(hidden_states, self.layer_idx, "post_attn")
-        # POST_ATTN steers the combined tensor before it is split into the
-        # MLP-input path and the residual carried to the final add.
-        hidden_states = apply_layer_steering(
-            self, hidden_states, SteeringHookPoint.POST_ATTN
-        )
-        residual = hidden_states
+        if self._post_attn_site_live():
+            # An intervention can read or edit post_attn on this layer: form
+            # the residual sum ahead of the norm so the hook sees (and steers)
+            # the tensor both the MLP input and the carried residual derive
+            # from. This gives up upstream's fused add+norm for this layer.
+            hidden_states = hidden_states + residual
+            maybe_capture_residual(hidden_states, self.layer_idx, "post_attn")
+            # POST_ATTN steers the combined tensor before it is split into the
+            # MLP-input path and the residual carried to the final add.
+            hidden_states = apply_layer_steering(
+                self, hidden_states, SteeringHookPoint.POST_ATTN
+            )
+            residual = hidden_states
 
-        # MLP runs unconditionally (same inputs for MoE and non-MoE)
-        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+            # MLP runs unconditionally (same inputs for MoE and non-MoE)
+            hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        else:
+            # No intervention at post_attn here: upstream's fused add+norm.
+            hidden_states, residual = self.pre_feedforward_layernorm(
+                hidden_states, residual
+            )
         # mlp_in is the normed dense-MLP input. On MoE layers the parallel MoE
         # branch is normed separately, so mlp_in covers (and injects into)
         # only the dense path; mlp_out still sees the combined branch.
@@ -925,6 +1052,7 @@ class Gemma4SelfDecoderLayers(nn.Module):
         prefix: str = "",
         decoder_layers: list[Gemma4DecoderLayer],
         layer_idx_start: int,
+        kv_only_layer: Gemma4DecoderLayer | None,
         embed_tokens: VocabParallelEmbedding,
         normalizer: torch.Tensor,
         embed_tokens_per_layer: VocabParallelEmbedding | None,
@@ -937,6 +1065,7 @@ class Gemma4SelfDecoderLayers(nn.Module):
         super().__init__()
         self.decoder_layers = decoder_layers
         self.layer_idx_start = layer_idx_start
+        self.kv_only_layer = kv_only_layer
 
         config = _get_text_config(vllm_config.model_config.hf_config)
         self.config = config
@@ -1031,7 +1160,7 @@ class Gemma4SelfDecoderLayers(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
         per_layer_inputs: torch.Tensor | None = None,
         **kwargs,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
             per_layer_inputs = self.project_per_layer_inputs(
@@ -1052,14 +1181,23 @@ class Gemma4SelfDecoderLayers(nn.Module):
             per_layer_inputs,
             **kwargs,
         )
-        return hidden_states, per_layer_inputs
+        kv_cache_dep = None
+        if self.kv_only_layer is not None:
+            kv_cache_dep = self.kv_only_layer.self_attn.forward_kv_only(
+                positions, self.kv_only_layer.input_layernorm(hidden_states)
+            )
+        return hidden_states, per_layer_inputs, kv_cache_dep
 
 
 @support_torch_compile(
     enable_if=lambda vllm_config: vllm_config.cache_config.kv_sharing_fast_prefill
 )
 class Gemma4CrossDecoderLayers(nn.Module):
-    """Cross-decoder layers (YOCO second half, KV-shared)."""
+    """Cross-decoder layers (YOCO second half, KV-shared).
+
+    Starts with the last self-decoder layer when it is split (see
+    `_get_kv_reader`).
+    """
 
     def __init__(
         self,
@@ -1090,13 +1228,70 @@ class Gemma4CrossDecoderLayers(nn.Module):
         )
 
 
+def _get_kv_reader(
+    vllm_config: VllmConfig,
+    layers: nn.ModuleList,
+    first_kv_shared_layer_idx: int,
+) -> Attention | None:
+    """Attention of a KV-shared layer that reads the last KV-producing layer.
+
+    With fast prefill, that layer only has to cache K/V for all tokens; the rest
+    of it runs in the cross-decoder on the logits rows, attending through the
+    returned layer. Returns None if the layer cannot be split this way.
+    """
+    # The cross-decoder runs on gathered rows, which the per-token LoRA mapping
+    # and pipeline stages do not support.
+    if (
+        not vllm_config.cache_config.kv_sharing_fast_prefill
+        or first_kv_shared_layer_idx == 0
+        or vllm_config.lora_config is not None
+        or vllm_config.parallel_config.pipeline_parallel_size > 1
+    ):
+        return None
+    # The split caches the producer's K/V from ``input_layernorm`` of the
+    # incoming hidden states, bypassing the layer's pre_attn hook, and runs the
+    # rest of the layer on the logits rows only. Keep the layer whole when
+    # steering, patching or capture can touch it.
+    if interventions_configured(vllm_config):
+        return None
+    # Breakable piecewise graphs capture the whole model before the gathered
+    # logits rows are known. Keep the producer on all rows in that mode.
+    compilation = vllm_config.compilation_config
+    if (
+        compilation.use_breakable_cudagraph
+        and compilation.cudagraph_mode.has_piecewise_cudagraphs()
+    ):
+        return None
+    attn = layers[first_kv_shared_layer_idx - 1].self_attn.attn
+    # K/V are cached without the attention forward, and read with the reader's
+    # KV cache scales.
+    if attn.attn_backend.forward_includes_kv_cache_update or is_quantized_kv_cache(
+        attn.kv_cache_dtype
+    ):
+        return None
+    return next(
+        (
+            layer.self_attn.attn
+            for layer in layers[first_kv_shared_layer_idx:]
+            if layer.self_attn.attn.kv_sharing_target_layer_name == attn.layer_name
+        ),
+        None,
+    )
+
+
 @support_torch_compile(
     enable_if=lambda vllm_config: not vllm_config.cache_config.kv_sharing_fast_prefill
 )
 class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
     supports_aux_hidden_states_over_pp = True
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        full_attention_mm_prefix: bool = False,
+    ):
         super().__init__()
         config = _get_text_config(vllm_config.model_config.hf_config)
         cache_config = vllm_config.cache_config
@@ -1192,6 +1387,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
                 config,
                 cache_config=cache_config,
                 quant_config=quant_config,
+                full_attention_mm_prefix=full_attention_mm_prefix,
                 prefix=prefix,
                 max_steering_tokens=max_steering_tokens,
                 max_steering_configs=max_steering_configs,
@@ -1221,13 +1417,30 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         from vllm.compilation.backends import set_model_tag
 
+        # Under fast prefill, the last self-decoder layer only needs to cache
+        # K/V for all tokens: the rest of it runs in the cross-decoder.
+        split_idx = first_kv_shared_layer_idx
+        kv_only_layer = None
+        kv_reader = _get_kv_reader(vllm_config, self.layers, split_idx)
+        if kv_reader is not None:
+            split_idx -= 1
+            kv_only_layer = self.layers[split_idx]
+            producer = kv_only_layer.self_attn
+            producer.fast_prefill_reader_layer_name = kv_reader.layer_name
+            # Keep the producer's name and full metadata for connector wait/save.
+            # Only the backend attention call needs the reader's gathered rows.
+            producer.attn.impl.forward = partial(
+                _forward_with_kv_reader, kv_reader.layer_name
+            )
+
         # Layers 0..(K-1) are self-decoder layers in YOCO
         with set_model_tag("self_decoder"):
             self.self_decoder = Gemma4SelfDecoderLayers(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.self_decoder",
-                decoder_layers=self.layers[:first_kv_shared_layer_idx],
+                decoder_layers=self.layers[:split_idx],
                 layer_idx_start=0,
+                kv_only_layer=kv_only_layer,
                 embed_tokens=self.embed_tokens,
                 normalizer=self.normalizer,
                 embed_tokens_per_layer=getattr(self, "embed_tokens_per_layer", None),
@@ -1248,8 +1461,8 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
             self.cross_decoder = Gemma4CrossDecoderLayers(
                 vllm_config=vllm_config,
                 prefix=f"{prefix}.cross_decoder",
-                decoder_layers=self.layers[first_kv_shared_layer_idx:],
-                layer_idx_start=first_kv_shared_layer_idx,
+                decoder_layers=self.layers[split_idx:],
+                layer_idx_start=split_idx,
             )
 
         self.fast_prefill_enabled = cache_config.kv_sharing_fast_prefill
@@ -1365,7 +1578,7 @@ class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
 
         batch_size = positions.size(0)
         self.positions[:batch_size].copy_(positions)
-        self_decoder_hidden_states, per_layer_inputs = self.self_decoder(
+        self_decoder_hidden_states, per_layer_inputs, _ = self.self_decoder(
             input_ids=input_ids,
             positions=self.positions[:batch_size],
             inputs_embeds=inputs_embeds,
