@@ -30,6 +30,7 @@ from collections.abc import Iterator
 from fnmatch import fnmatchcase
 
 import torch
+from torch.nn.parameter import UninitializedTensorMixin
 
 import vllm.envs as envs
 from vllm.config import ModelConfig, VllmConfig, get_current_vllm_config_or_none
@@ -285,6 +286,11 @@ def _module_refusal(model: torch.nn.Module) -> str | None:
             # its post-load processing runs once per quant method (a guard on
             # the method, not the module): a reload would keep checkpoint bytes
             return f"humming ({name})"
+    for name, tensor in loadable_tensors(model):
+        if isinstance(tensor, UninitializedTensorMixin):
+            # an out-of-tree quant method builds it in post-load processing
+            # (the GGUF plugin's merged linears): no checkpoint layout exists
+            return f"lazy parameters ({name})"
     return None
 
 
