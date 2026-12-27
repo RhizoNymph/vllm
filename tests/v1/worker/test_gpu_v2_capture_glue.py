@@ -464,6 +464,11 @@ def test_warmup_kernels_flags_execute_model_as_warmup(monkeypatch):
     monkeypatch.setattr(warmup_mod, "_cap_num_warmup_reqs", lambda _mr, n, _l: n)
     monkeypatch.setattr(
         warmup_mod,
+        "_WarmupBlockIds",
+        lambda _mr: SimpleNamespace(writes_to_null_block=True, alloc=lambda _c: ()),
+    )
+    monkeypatch.setattr(
+        warmup_mod,
         "PoolingParams",
         lambda **_k: SimpleNamespace(verify=lambda _mc: None),
     )

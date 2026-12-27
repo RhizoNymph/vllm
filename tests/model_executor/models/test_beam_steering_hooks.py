@@ -172,6 +172,8 @@ def _built_layer(monkeypatch, mod, vllm_config, *, prefix="model.layers.3", **kw
     vllm_config.model_config.hf_config = config
     vllm_config.cache_config = None
     vllm_config.quant_config = None
+    # The NVIDIA layer passes ``lora_enabled`` to its attention.
+    vllm_config.lora_config = None
     return mod.BeamDecoderLayer(vllm_config=vllm_config, prefix=prefix, **kw)
 
 

@@ -112,8 +112,10 @@ make that work:
   that object before the model is built, and a freshly built draft config
   would drop them (the indexer's bf16 `index_qk_proj` then gets a GGUF method).
 * Under pipeline parallelism the draft runs on the last stage, which has no
-  target input embedding, so `Qwen4ExpMTP` sets `has_own_embed_tokens` and
-  loads its own; the LM head is still shared from the target.
+  target input embedding. Upstream's loader now builds the target's embedding
+  on that stage for the drafter (`build_target_embed_for_drafter`), so
+  `Qwen4ExpMTP` no longer sets `has_own_embed_tokens` or loads its own; the
+  LM head is still shared from the target.
 
 Measured on 2x RTX 3090 (PP=2): k=2 accepts ~60% of drafts and lifts
 single-stream decode by ~45%; k=3 is slower than k=2. Greedy outputs drift

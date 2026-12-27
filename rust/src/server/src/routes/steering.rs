@@ -7,8 +7,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::Json;
-use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
@@ -19,6 +17,7 @@ use crate::error::ApiError;
 use crate::middleware;
 use crate::state::AppState;
 use crate::steering_modules::{self, SteeringModuleBroadcast};
+use crate::utils::Json;
 
 /// Reject a mutation when steering API keys are configured and the request's
 /// bearer token doesn't match — mirroring the Python frontend's
@@ -96,10 +95,12 @@ pub async fn list_steering_modules(
 pub async fn register_steering_modules(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Result<Json<RegisterModulesRequest>, JsonRejection>,
+    // Taken as a `Result` so a missing or wrong steering API key is reported
+    // before a malformed body.
+    body: Result<Json<RegisterModulesRequest>, ApiError>,
 ) -> Result<Json<SteeringModulesResponse>, ApiError> {
     authorize_steering_mutation(&state, &headers)?;
-    let Json(body) = body.map_err(|error| ApiError::json_parse_error(error.body_text()))?;
+    let Json(body) = body?;
     if body.modules.is_empty() {
         return Err(ApiError::invalid_request(
             "`modules` must not be empty".to_string(),

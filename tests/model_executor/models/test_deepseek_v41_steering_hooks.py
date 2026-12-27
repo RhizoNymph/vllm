@@ -140,7 +140,6 @@ def _built_layer(monkeypatch, vllm_config, idx=1):
     monkeypatch.setattr(nv, "_select_dsv4_attn_cls", lambda vc: lambda *a, **k: _Attn())
     monkeypatch.setattr(nv, "DeepseekV4MoE", lambda *a, **k: _Ffn())
     monkeypatch.setattr(nv, "RMSNorm", _Norm)
-    monkeypatch.setattr(nv, "use_ampere_mhc", lambda: False)
     monkeypatch.setattr(nv, "_shard_fused_wqa_wkv", lambda vc: False)
     monkeypatch.setattr(nv, "mhc_boundary_weight", lambda *a: None)
     layer = nv.DeepseekV4DecoderLayer(vllm_config, prefix=f"model.layers.{idx}")
@@ -328,14 +327,12 @@ def _with(**kwargs):
 def test_mhc_overlap_off_under_interventions(monkeypatch, configured):
     """The side-stream coefficients (and the all-reduce fused with them)."""
     monkeypatch.setattr(nv, "supports_mhc_overlap", lambda vc: True)
-    monkeypatch.setattr(nv, "supports_ampere_mhc_overlap", lambda vc: True)
-    assert nv._mhc_overlap_support(_with(**configured)) == (False, False)
+    assert nv._mhc_overlap_support(_with(**configured)) is False
 
 
 def test_mhc_overlap_kept_without_interventions(monkeypatch):
     monkeypatch.setattr(nv, "supports_mhc_overlap", lambda vc: True)
-    monkeypatch.setattr(nv, "supports_ampere_mhc_overlap", lambda vc: False)
-    assert nv._mhc_overlap_support(_vllm_config(steering=False)) == (True, False)
+    assert nv._mhc_overlap_support(_vllm_config(steering=False)) is True
 
 
 def _sp_config(*, steering, moe_backend="auto"):

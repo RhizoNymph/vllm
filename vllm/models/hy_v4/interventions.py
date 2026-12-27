@@ -40,15 +40,31 @@ from vllm.models.common.interventions import (
     interventions_configured,
     register_layer_steering_buffers,
 )
+from vllm.models.hy_v4.common.sequence_parallel import ihc_sequence_parallel_enabled
 
 __all__ = [
     "interventions_configured",
     "register_hy_v4_steering_buffers",
+    "use_ihc_sequence_parallel",
     "steer",
     "steer_and_capture_ihc",
     "steer_block",
     "steer_streams",
 ]
+
+
+def use_ihc_sequence_parallel(vllm_config: VllmConfig, supported: bool) -> bool:
+    """Whether the iHC rows (and every hook tensor) run on a TP token shard.
+
+    The sharded path hands each intervention hook a token shard (the
+    per-token steering index then no longer lines up with the rows) and
+    defers the attention / MLP all-reduces into a later reduce-scatter, so it
+    is turned off when steering, patching, or capture is configured. Shared
+    by the NVIDIA and ROCm models, like the upstream gate it wraps.
+    """
+    return ihc_sequence_parallel_enabled(
+        vllm_config, supported
+    ) and not interventions_configured(vllm_config)
 
 
 def register_hy_v4_steering_buffers(

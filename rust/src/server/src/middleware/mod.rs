@@ -9,6 +9,8 @@ mod error_log;
 mod load;
 mod metrics;
 mod offload;
+mod orca;
+mod request_body;
 mod request_id;
 
 pub use access_log::log_access;
@@ -19,4 +21,6 @@ pub use error_log::log_error_response;
 pub use load::track_server_load;
 pub use metrics::track_http_metrics;
 pub(crate) use offload::request_runtime_layer;
+pub use orca::report_orca_load;
+pub(crate) use request_body::request_body_layer;
 pub use request_id::set_request_id_header;

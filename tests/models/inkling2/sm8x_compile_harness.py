@@ -5,9 +5,10 @@
 Run as a script (`test_sm8x_compile.py` runs it in a subprocess): it
 installs a fake Triton CUDA driver that reports compute capability
 `--arch` (86 by default) with that architecture's shared-memory limit and a
-no-op launcher, makes vLLM's platform report the same capability, then
-calls the kernel wrappers the SM8x path uses with CPU tensors of the Inkling
-2 Mini shapes. Every launch is compiled through ptxas for that target and
+no-op launcher, makes vLLM's platform report the same capability (and the
+PDL support and shared-memory limit the kernels key off), then calls the
+kernel wrappers the SM8x path uses with CPU tensors of the Inkling 2 Mini
+shapes. Every launch is compiled through ptxas for that target and
 checked against the per-block shared-memory limit, so PTX that needs a
 newer architecture (`griddepcontrol`, TMA, FP8 conversions) or tiles that
 do not fit fail here without a GPU. Nothing executes.
@@ -97,6 +98,14 @@ def _patch_platform(arch: int) -> None:
     cap = DeviceCapability(major=arch // 10, minor=arch % 10)
     cls = type(current_platform)
     cls.get_device_capability = classmethod(lambda c, device_id=0: cap)
+    # The kernels' guards: `launch_pdl=current_platform.is_arch_support_pdl()`
+    # (the CUDA platform's rule; a CPU-only host resolves another platform
+    # class) and `get_max_shared_memory_bytes()` (a `vllm._C` op on a real
+    # device), which `ops.linear` binds at import.
+    cls.is_arch_support_pdl = classmethod(lambda c: c.has_device_capability(90))
+    import vllm.utils.mem_utils as mem_utils
+
+    mem_utils.get_max_shared_memory_bytes = lambda gpu=0: _MAX_SHARED[arch]
 
 
 def _cases(arch: int):
@@ -467,12 +476,9 @@ def main() -> int:
     args = parser.parse_args()
     compiled = _install_fake_driver(args.arch)
     _patch_platform(args.arch)
-    try:
-        from vllm.models.inkling2.nvidia.ops import pdl, use_pdl
-    except ImportError:
-        print("note: no PDL guard in this tree (vllm.models.inkling2...ops.pdl)")
-    else:
-        assert pdl.LAUNCH_PDL == use_pdl() == (args.arch >= 90)
+    from vllm.platforms import current_platform
+
+    assert current_platform.is_arch_support_pdl() == (args.arch >= 90)
     failures = 0
     total = 0
     for label, thunk in _cases(args.arch):

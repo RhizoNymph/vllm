@@ -1018,7 +1018,7 @@ worth tightening:
   `spec_touches_prompt` / `min_captured_prompt_position` classifiers,
   relaxed `SamplingParams` construction, and the
   `Request.get_skip_reading_prefix_cache` / `get_capture_prefix_cache_limit`
-  accessors. `tests/entrypoints/openai/test_capture_protocol.py` covers
+  accessors. `tests/entrypoints/unit_tests/openai/test_capture_protocol.py` covers
   `_admit_capture` setting `capture_touches_prompt` and
   `capture_min_prompt_position`.
 - `tests/v1/core/test_prefix_caching.py::test_capture_clamps_prefix_cache_hit`

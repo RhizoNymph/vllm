@@ -26,6 +26,9 @@ from tests.model_executor.models.steering_hook_utils import (
     record_hooks,
     set_global_vector,
 )
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 from vllm.models.muse_spark.amd import model as amd
 from vllm.models.muse_spark.common import interventions as common
 from vllm.models.muse_spark.common.layers import (
@@ -66,11 +69,38 @@ class _Attn(nn.Module):
         self.value = value
         self.pre_qkv_proj_norm = _Norm(1.0)
         self.o_proj = SimpleNamespace(reduce_results=True)
+        # A BF16 projection: the ROCm layer asks it whether it takes FP8 rows.
+        self.qkv_proj = SimpleNamespace()
+        self.fp8_calls = 0
 
     def can_fuse_sp_gather(self, x):
         return False
 
     def forward(self, positions, hidden_states, **kwargs):
+        return torch.full_like(hidden_states, self.value)
+
+    def forward_fp8(self, positions, xq, xs, shard=None):
+        """ROCm FP8 ``qkv_proj`` entry: per-token FP8 rows and their scales."""
+        self.fp8_calls += 1
+        return torch.full_like(xq, self.value)
+
+
+class _Fp8PoolerFFN(nn.Module):
+    """ROCm MoE stub whose pooler takes per-token FP8 rows.
+
+    Records the BF16 input and the pre-quantized ``fp8_act`` rows it is given.
+    """
+
+    def __init__(self, value: float):
+        super().__init__()
+        self.value = value
+        self.pooler = SimpleNamespace(_input_quant_key=kFp8DynamicTokenSym)
+        self.seen = None
+        self.fp8_act = None
+
+    def forward(self, hidden_states, shard=None, fp8_act=None):
+        self.seen = hidden_states.detach().clone()
+        self.fp8_act = fp8_act
         return torch.full_like(hidden_states, self.value)
 
 
@@ -275,6 +305,147 @@ def test_nvidia_mlp_in_edit_reaches_fp32_router_input():
     set_global_vector(layer, "mlp_in", torch.zeros(4), num_tokens=2)
     _run(layer, x.clone())
     assert torch.equal(moe.router_seen, torch.full((2, 4), 7.0))
+
+
+# ---------------------------------------------------------------------------
+# ROCm FP8 dense linears (online fp8_per_channel qkv_proj / pooler)
+# ---------------------------------------------------------------------------
+
+
+def _fp8_qkv_layer(monkeypatch, **kwargs):
+    """A ROCm layer whose ``qkv_proj`` takes the pre-qkv norm's FP8 rows.
+
+    The quantizer is swapped for a pass-through so the branch runs on CPU.
+    """
+    monkeypatch.setattr(amd.usp, "quant_rows", lambda x: (x, torch.ones(x.shape[0])))
+    layer = _layer(amd, **kwargs)
+    layer.self_attn.qkv_proj = SimpleNamespace(_input_quant_key=kFp8DynamicTokenSym)
+    return layer
+
+
+def test_amd_fp8_qkv_path_emits_every_hook(monkeypatch):
+    """The FP8 ``qkv_proj`` branch returns early; it must still emit pre_attn."""
+    rec = record_hooks(monkeypatch, amd)
+    layer = _fp8_qkv_layer(monkeypatch)
+    out = _run(layer, torch.ones(2, 4))
+
+    assert layer.self_attn.fp8_calls == 1
+    assert rec.order == ALL_HOOKS
+    assert torch.equal(rec.seen("pre_attn"), torch.full((2, 4), 1.0))
+    assert rec.seen("pre_attn").dtype == torch.float32
+    assert torch.equal(rec.seen("post_attn"), torch.full((2, 4), 7.0))
+    assert torch.equal(rec.seen("post_block"), torch.full((2, 4), 22.0))
+    assert torch.equal(out, torch.full((2, 4), 22.0))
+
+
+def test_amd_fp8_qkv_path_deferred_stream_input(monkeypatch):
+    """pre_attn sees the previous layer's boundary blended, as on the BF16 path."""
+    rec = record_hooks(monkeypatch, amd)
+    layer = _fp8_qkv_layer(monkeypatch)
+    prev = MuseSparkResidualStream(
+        stream=torch.full((1, 4), 10.0),
+        branch=torch.ones(1, 4, dtype=torch.bfloat16),
+        post_norm=_Norm(1.0),
+        connection=MuseSparkResidualConnection(),
+    )
+    _run(layer, prev, n=1)
+    assert layer.self_attn.fp8_calls == 1
+    assert torch.equal(rec.seen("pre_attn"), torch.full((1, 4), 11.0))
+    assert torch.equal(rec.seen("post_attn"), torch.full((1, 4), 17.0))
+
+
+def test_amd_fp8_qkv_path_pre_attn_steering_reaches_block_output(monkeypatch):
+    from vllm.models.common.interventions import register_layer_steering_buffers
+
+    layer = _fp8_qkv_layer(monkeypatch)
+    register_layer_steering_buffers(layer, fake_vllm_config(), 4)
+    x = torch.ones(2, 4)
+    base = _run(layer, x.clone())
+
+    vec = torch.tensor([1.0, -2.0, 0.5, 4.0])
+    set_global_vector(layer, "pre_attn", vec, num_tokens=2)
+    assert torch.allclose(_run(layer, x.clone()) - base, vec.expand(2, 4))
+
+
+def test_amd_fp8_qkv_path_unconfigured_layer_keeps_deferred_path(monkeypatch):
+    rec = record_hooks(monkeypatch, amd)
+    layer = _fp8_qkv_layer(monkeypatch, intervenable=False)
+    out = _run(layer, torch.ones(2, 4))
+    assert layer.self_attn.fp8_calls == 1
+    assert isinstance(out, MuseSparkResidualStream)
+    assert rec.order == []
+
+
+def _fused_fp8_boundary(calls):
+    """Stand-in for the quantizing boundary kernel: blends like the unfused
+    path and also hands back FP8 rows of the FFN input."""
+
+    def fused(boundary, pre_norm, *, out_dtype):
+        calls.append(pre_norm)
+        ffn_in, stream = amd.norm_residual_then_norm(
+            boundary, pre_norm, out_dtype=out_dtype
+        )
+        return ffn_in, stream, "fq", "fs"
+
+    return fused
+
+
+def test_amd_fp8_pooler_hooked_layer_feeds_the_hooked_ffn_input(monkeypatch):
+    """With an FP8 pooler the stock layer hands the MoE FP8 rows quantized
+    inside the pre-FFN norm, ahead of every hook. A hooked layer skips that
+    kernel: all four FFN-side hooks fire and the MoE reads the hooked input."""
+    fused_calls: list[object] = []
+    monkeypatch.setattr(
+        amd, "_norm_residual_norm_fp8", _fused_fp8_boundary(fused_calls)
+    )
+    ffn = _Fp8PoolerFFN(5.0)
+    layer = _steerable(amd, ffn=ffn)
+    x = torch.ones(2, 4)
+    base = _run(layer, x.clone())
+    assert fused_calls == []
+    assert ffn.fp8_act is None
+    assert torch.equal(ffn.seen.float(), torch.full((2, 4), 7.0))
+    assert isinstance(base, torch.Tensor)
+    assert torch.equal(base, torch.full((2, 4), 22.0))
+
+    vec = torch.tensor([1.0, -2.0, 0.5, 4.0])
+    set_global_vector(layer, "mlp_in", vec, num_tokens=2)
+    _run(layer, x.clone())
+    assert ffn.fp8_act is None
+    assert torch.allclose(ffn.seen.float(), (7.0 + vec).expand(2, 4))
+    set_global_vector(layer, "mlp_in", torch.zeros(4), num_tokens=2)
+
+    for hook in ("post_attn", "mlp_out", "post_block"):
+        set_global_vector(layer, hook, vec, num_tokens=2)
+        out = _run(layer, x.clone())
+        assert torch.allclose(out - base, vec.expand(2, 4)), hook
+        set_global_vector(layer, hook, torch.zeros(4), num_tokens=2)
+
+
+def test_amd_fp8_pooler_hook_order(monkeypatch):
+    rec = record_hooks(monkeypatch, amd)
+    layer = _layer(amd, ffn=_Fp8PoolerFFN(5.0))
+    out = _run(layer, torch.ones(2, 4))
+    assert rec.order == ALL_HOOKS
+    assert torch.equal(rec.seen("mlp_out"), torch.full((2, 4), 15.0))
+    assert torch.equal(out, torch.full((2, 4), 22.0))
+
+
+def test_amd_fp8_pooler_unconfigured_layer_keeps_fused_quant(monkeypatch):
+    """Without interventions the FP8 pooler still gets the norm's FP8 rows."""
+    rec = record_hooks(monkeypatch, amd)
+    fused_calls: list[object] = []
+    monkeypatch.setattr(
+        amd, "_norm_residual_norm_fp8", _fused_fp8_boundary(fused_calls)
+    )
+    ffn = _Fp8PoolerFFN(5.0)
+    layer = _layer(amd, intervenable=False, ffn=ffn)
+    out = _run(layer, torch.ones(2, 4))
+    assert fused_calls == [layer.pre_ffn_norm]
+    assert ffn.fp8_act == ("fq", "fs")
+    assert isinstance(out, MuseSparkResidualStream)
+    assert rec.order == []
+    assert torch.equal(_block_output(out), torch.full((2, 4), 22.0))
 
 
 def test_nvidia_sequence_shard_is_gathered_for_hooks(monkeypatch):

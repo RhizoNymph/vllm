@@ -13,12 +13,13 @@ from vllm.config.compilation import (
 )
 from vllm.config.device import DeviceConfig
 from vllm.config.diffusion import DiffusionConfig
+from vllm.config.ec_events import ECEventsConfig
 from vllm.config.ec_manager_config import EncoderCacheManagerConfig
 from vllm.config.ec_transfer import ECTransferConfig
 from vllm.config.engram import EngramConfig
 from vllm.config.fault_tolerance import FaultToleranceConfig
 from vllm.config.kernel import KernelConfig
-from vllm.config.kv_events import KVEventsConfig
+from vllm.config.kv_events import KVEventsConfig, PublisherConfig
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.load import LoadConfig
 from vllm.config.logging import LoggingConfig
@@ -30,6 +31,7 @@ from vllm.config.model import (
     str_dtype_to_torch_dtype,
     try_match_architecture_defaults,
 )
+from vllm.config.model_share import ModelShareConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.config.observability import ObservabilityConfig
 from vllm.config.offload import (
@@ -90,6 +92,8 @@ __all__ = [
     "DeviceConfig",
     # From vllm.config.diffusion
     "DiffusionConfig",
+    # From vllm.config.ec_events
+    "ECEventsConfig",
     # From vllm.config.ec_manager_config
     "EncoderCacheManagerConfig",
     # From vllm.config.ec_transfer
@@ -100,6 +104,7 @@ __all__ = [
     "KernelConfig",
     # From vllm.config.kv_events
     "KVEventsConfig",
+    "PublisherConfig",
     # From vllm.config.kv_transfer
     "KVTransferConfig",
     # From vllm.config.load
@@ -115,6 +120,8 @@ __all__ = [
     "iter_architecture_defaults",
     "str_dtype_to_torch_dtype",
     "try_match_architecture_defaults",
+    # From vllm.config.model_share
+    "ModelShareConfig",
     # From vllm.config.multimodal
     "MultiModalConfig",
     # From vllm.config.observability

@@ -589,7 +589,7 @@ real-weights generation tests in `tests/models/language/generation/`
 clamp tier, gated-spec neutrality without a monitor, and prefix-cache
 isolation), and the live-server HTTP flow (register →
 `sae_clamp_specs` → global tier, spare-slot hot registration on a
-compiled engine) in `tests/entrypoints/serve/e2e/test_server_sae_e2e.py`.
+compiled engine) in `tests/entrypoints/e2e/serve/interp/test_server_sae_e2e.py`.
 
 Decoder `*.py` model files: **no changes** — SAE dispatch is
 centralized inside `apply_layer_steering` / `apply_block_steering`, so

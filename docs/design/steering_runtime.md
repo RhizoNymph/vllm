@@ -327,6 +327,14 @@ When that happens, the request must refresh all APC-related state:
 
 If those are not refreshed together, cache hits and misses become incorrect.
 
+The chain rebuild applies only to a session whose block keys carry steering or
+patch components, before or after the update
+(`Request.has_intervention_block_hash_keys`). A session with neither keeps
+upstream's incremental update: the hashes of its kept blocks are left alone.
+Under lookahead hashing (MTP and EAGLE drafters) such a hash can be keyed by
+the sampled token the continuation discards, and upstream re-keys it only when
+the KV is recomputed.
+
 ## Strict Capacity Contract
 
 Capacity bookkeeping is owned by the scheduler. Before a request that uses
